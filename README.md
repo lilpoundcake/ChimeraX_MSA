@@ -6,8 +6,10 @@ fully local progressive alignment, CDR highlighting, consensus display, scalable
 alignment text, and amino-acid coloring. Sequences are never sent to an alignment
 web service.
 
-Sequence rows can be reordered by drag-and-drop or with the up/down buttons while
-retaining selection. Cell-width scaling also scales the residue font.
+Sequence rows can be reordered by dragging their information cells or with the
+up/down buttons while retaining selection. Dragging residue letters selects them,
+and the standard Copy shortcut copies selected aligned sequence text. Cell-width
+scaling also scales the residue font.
 
 Recognized antibody chains are aligned by their ANARCII positions for the active
 IMGT, Kabat, Chothia, or Martin scheme. Heavy and light numbering coordinates are

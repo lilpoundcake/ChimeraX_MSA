@@ -1,6 +1,6 @@
 import pytest
 
-from src.workspace import AlignmentWorkspace, RowSource, parse_fasta
+from src.workspace import AlignmentWorkspace, RowSource, alignment_fasta, parse_fasta
 
 
 def test_gap_coordinate_mapping_and_structure_residue_mapping():
@@ -68,3 +68,13 @@ def test_workspace_consensus_uses_current_alignment():
     second, _ = workspace.add_row("two", "ATD")
     workspace.apply_alignment({str(first.row_id): "A-CD", str(second.row_id): "AT-D"})
     assert workspace.consensus() == "ATCD"
+
+
+def test_alignment_fasta_preserves_gaps_order_and_wraps_lines():
+    workspace = AlignmentWorkspace()
+    first, _ = workspace.add_row("heavy", "ACDE")
+    second, _ = workspace.add_row("light\nchain", "FGHI")
+    workspace.apply_alignment({str(first.row_id): "A-CDE", str(second.row_id): "FG-HI"})
+    assert alignment_fasta(workspace.rows, line_width=3) == (
+        ">heavy\nA-C\nDE\n>light chain\nFG-\nHI\n"
+    )

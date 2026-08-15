@@ -9,11 +9,17 @@ alignment without sending sequences to a server, while local ANARCII supplies IM
 Kabat, Chothia, and Martin annotations. Use
 <b>Float / Dock</b> to move the same live tool between a separate window and the main
 ChimeraX window.</p>
+<p>Use <b>Export Alignment…</b> to save all sequence rows in their current order as
+aligned FASTA. Alignment gaps are preserved; the optional consensus display row is
+not exported.</p>
 <p>Recognized antibody rows are aligned by ANARCII positions in the active scheme;
 heavy and light coordinates are not treated as equivalent. Unnumbered rows are kept
 in a separate locally aligned block.</p>
-<p>Drag one or more selected sequence rows to reorder them, or use the up/down
-buttons repeatedly; moved rows remain selected after each operation.</p>
+<p>Drag one or more selected sequence rows by the Sequence, Type, or Source cells
+to reorder them, or use the up/down buttons repeatedly; moved rows remain selected
+after each operation. Dragging across residue letters selects letters instead of
+reordering rows. Press <b>Cmd+C</b> on macOS or <b>Ctrl+C</b> elsewhere to copy the
+selected aligned letters as plain text, one line per sequence.</p>
 <h2>Interaction</h2>
 <p>Selecting aligned residues selects mapped structure residues. Structure selections are
 outlined in the grid. Choose residue-type or CDR coloring and use <b>Apply to Structures</b>
@@ -30,6 +36,7 @@ the alignment to compact single-line rows.</p>
 abmsa show
 abmsa add &lt;chain-spec&gt;
 abmsa import &lt;fasta-path&gt;
+abmsa export &lt;fasta-path&gt;
 abmsa remove &lt;row-id-list&gt;
 abmsa align
 abmsa diagnose

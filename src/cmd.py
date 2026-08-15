@@ -19,6 +19,10 @@ def abmsa_import(session, path):
     return _tool(session).import_fasta(path)
 
 
+def abmsa_export(session, path):
+    return _tool(session).export_alignment(path)
+
+
 def abmsa_remove(session, row_ids):
     return _tool(session).remove_rows(row_ids)
 
@@ -112,6 +116,15 @@ def register_abmsa_command(logger):
             synopsis="import FASTA sequences into Antibody MSA",
         ),
         abmsa_import,
+        logger=logger,
+    )
+    register(
+        "abmsa export",
+        CmdDesc(
+            required=[("path", StringArg)],
+            synopsis="export the current Antibody MSA as aligned FASTA",
+        ),
+        abmsa_export,
         logger=logger,
     )
     register(

@@ -151,6 +151,22 @@ def parse_fasta(text: str):
     return records
 
 
+def alignment_fasta(rows, line_width=80):
+    """Serialize aligned rows as FASTA without changing gaps or row order."""
+    if line_width < 1:
+        raise ValueError("FASTA line width must be positive")
+    records = []
+    for row in rows:
+        name = " ".join(str(row.name).splitlines()).strip() or "sequence_%s" % row.row_id
+        aligned = row.aligned or row.sequence
+        chunks = [
+            aligned[offset : offset + line_width]
+            for offset in range(0, len(aligned), line_width)
+        ]
+        records.append(">%s\n%s" % (name, "\n".join(chunks)))
+    return "\n".join(records) + ("\n" if records else "")
+
+
 class AlignmentWorkspace:
     def __init__(self):
         self.rows: list[WorkspaceRow] = []

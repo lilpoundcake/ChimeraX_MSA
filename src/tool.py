@@ -191,7 +191,12 @@ class AntibodyAlignmentModel:
                     return item_is_drop_enabled
                 flags = item_is_enabled | item_is_selectable
                 if tool._workspace_row_index(index.row()) is not None:
-                    flags |= item_is_drag_enabled | item_is_drop_enabled
+                    # Residue cells must remain available for click-and-drag
+                    # range selection.  Rows are draggable only by their
+                    # Sequence/Type/Source cells.
+                    if index.column() < self.META_COLUMNS:
+                        flags |= item_is_drag_enabled
+                    flags |= item_is_drop_enabled
                 return flags
 
             def supportedDropActions(self):
@@ -384,6 +389,7 @@ class AntibodyMSATool(ToolInstance):
 
     def _build_ui(self):
         from Qt.QtCore import Qt
+        from Qt.QtGui import QKeySequence, QShortcut
         from Qt.QtWidgets import (
             QAbstractItemView,
             QCheckBox,
@@ -429,6 +435,7 @@ class AntibodyMSATool(ToolInstance):
         button("Add Selected", self.add_selected_chains)
         button("Add Open Chains…", self.show_chain_picker)
         button("Import FASTA…", self.import_fasta_dialog)
+        button("Export Alignment…", self.export_alignment_dialog)
         button("Remove", self.remove_selected_rows)
         button("↑", lambda: self.move_selected_rows(-1), "Move selected rows up")
         button("↓", lambda: self.move_selected_rows(1), "Move selected rows down")
@@ -521,6 +528,8 @@ class AntibodyMSATool(ToolInstance):
         self.table.selectionModel().selectionChanged.connect(
             self._table_selection_changed
         )
+        self.copy_shortcut = QShortcut(QKeySequence.Copy, self.table)
+        self.copy_shortcut.activated.connect(self.copy_selected_sequences)
         outer.addWidget(self.table, 1)
 
         status_row = QHBoxLayout()
@@ -557,6 +566,49 @@ class AntibodyMSATool(ToolInstance):
             if row_index is not None:
                 selected.append((self.workspace.rows[row_index].row_id, index.column()))
         return selected
+
+    def selected_sequence_text(self):
+        """Return selected aligned characters, one line per sequence row."""
+        columns_by_row = defaultdict(set)
+        whole_rows = set()
+        for index in self.table.selectionModel().selectedIndexes():
+            row_index = self._workspace_row_index(index.row())
+            if row_index is None:
+                continue
+            row_id = self.workspace.rows[row_index].row_id
+            if index.column() < self.table_model.META_COLUMNS:
+                whole_rows.add(row_id)
+            else:
+                columns_by_row[row_id].add(
+                    index.column() - self.table_model.META_COLUMNS
+                )
+        lines = []
+        for row in self.workspace.rows:
+            if row.row_id in whole_rows:
+                text = row.aligned
+            else:
+                text = "".join(
+                    row.aligned[column]
+                    for column in sorted(columns_by_row.get(row.row_id, ()))
+                    if column < len(row.aligned)
+                )
+            if text:
+                lines.append(text)
+        return "\n".join(lines)
+
+    def copy_selected_sequences(self):
+        from Qt.QtWidgets import QApplication
+
+        text = self.selected_sequence_text()
+        if not text:
+            self._status("Select sequence letters or sequence rows to copy.")
+            return
+        QApplication.clipboard().setText(text)
+        count = text.count("\n") + 1
+        self._status(
+            "Copied selected sequence text from %d row%s."
+            % (count, "" if count == 1 else "s")
+        )
 
     def _restore_selected_cells(self, selected):
         if not selected:
@@ -765,6 +817,38 @@ class AntibodyMSATool(ToolInstance):
                 self.import_fasta(path)
             except Exception as error:
                 self._status("Could not import FASTA: %s" % error, log=True)
+
+    def export_alignment(self, path):
+        if not self.workspace.rows:
+            raise ValueError("the alignment has no sequence rows")
+        from .workspace import alignment_fasta
+
+        output = Path(path)
+        output.write_text(alignment_fasta(self.workspace.rows), encoding="utf-8")
+        self._status(
+            "Exported %d aligned sequence%s to %s."
+            % (
+                len(self.workspace.rows),
+                "" if len(self.workspace.rows) == 1 else "s",
+                output.name,
+            )
+        )
+        return output
+
+    def export_alignment_dialog(self):
+        from Qt.QtWidgets import QFileDialog
+
+        path, _ = QFileDialog.getSaveFileName(
+            self.tool_window.ui_area,
+            "Export Alignment",
+            "antibody_alignment.fasta",
+            "Aligned FASTA (*.fasta *.fa *.faa);;All files (*)",
+        )
+        if path:
+            try:
+                self.export_alignment(path)
+            except (OSError, ValueError) as error:
+                self._status("Could not export alignment: %s" % error, log=True)
 
     def remove_selected_rows(self):
         selected_rows = sorted(
