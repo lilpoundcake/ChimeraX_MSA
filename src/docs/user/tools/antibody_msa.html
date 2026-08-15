@@ -1,0 +1,42 @@
+<!DOCTYPE html>
+<html><head><meta charset="utf-8"><title>Antibody MSA</title></head>
+<body>
+<h1>Antibody MSA</h1>
+<p>Antibody MSA is a dockable or floating multiple-sequence alignment tool connected to
+open ChimeraX atomic structures. Add selected chains, choose chains from any open model,
+or import FASTA sequences. An in-bundle progressive aligner performs the general
+alignment without sending sequences to a server, while local ANARCII supplies IMGT,
+Kabat, Chothia, and Martin annotations. Use
+<b>Float / Dock</b> to move the same live tool between a separate window and the main
+ChimeraX window.</p>
+<p>Recognized antibody rows are aligned by ANARCII positions in the active scheme;
+heavy and light coordinates are not treated as equivalent. Unnumbered rows are kept
+in a separate locally aligned block.</p>
+<p>Drag one or more selected sequence rows to reorder them, or use the up/down
+buttons repeatedly; moved rows remain selected after each operation.</p>
+<h2>Interaction</h2>
+<p>Selecting aligned residues selects mapped structure residues. Structure selections are
+outlined in the grid. Choose residue-type or CDR coloring and use <b>Apply to Structures</b>
+to color atoms, cartoons, and molecular surfaces. The operation can be undone normally.</p>
+<p>Use <b>Consensus</b> to show or hide the majority-residue row. The
+<b>Cell width</b> control changes the horizontal scale of residue columns and scales
+the residue font with it. Choose a
+reference sequence and enable <b>Hide matching colors</b> to leave residues identical
+to that reference uncolored. <b>Hide antibody numbers</b> removes the per-residue
+scheme labels without hiding sequences, colors, or CDR indicators, and collapses
+the alignment to compact single-line rows.</p>
+<h2>Commands</h2>
+<pre>
+abmsa show
+abmsa add &lt;chain-spec&gt;
+abmsa import &lt;fasta-path&gt;
+abmsa remove &lt;row-id-list&gt;
+abmsa align
+abmsa diagnose
+abmsa scheme imgt|kabat|chothia|martin
+abmsa color residue|cdr applyToStructures true|false
+abmsa consensus true|false
+abmsa numbers true|false
+abmsa scale &lt;cell-width-pixels&gt;
+</pre>
+</body></html>

@@ -1,0 +1,28 @@
+<BundleInfo name="ChimeraX-AntibodyMSA" version="0.3.5"
+            package="chimerax.antibody_msa" minSessionVersion="1"
+            maxSessionVersion="1" limitedAPI="3.11">
+  <Author>ChimeraX Antibody MSA contributors</Author>
+  <Email>noreply@example.invalid</Email>
+  <URL>https://www.rbvi.ucsf.edu/chimerax/</URL>
+  <Synopsis>Multiple sequence alignment with antibody numbering</Synopsis>
+  <Description>
+    A structure-connected multiple sequence alignment viewer with IMGT, Kabat,
+    Chothia, and Martin antibody numbering and residue/CDR coloring.
+  </Description>
+  <Categories><Category name="Sequence"/></Categories>
+  <Dependencies>
+    <Dependency name="ChimeraX-Core" version="~=1.12"/>
+    <Dependency name="ChimeraX-UI" version="~=1.0"/>
+    <Dependency name="ChimeraX-Atomic" version="~=1.0"/>
+    <Dependency name="anarcii" version=">=2.0,&lt;3"/>
+  </Dependencies>
+  <DataFiles>
+    <DataFile>data/default.csmsa</DataFile>
+    <DataFile>docs/user/tools/antibody_msa.html</DataFile>
+  </DataFiles>
+  <Classifiers>
+    <PythonClassifier>Development Status :: 3 - Alpha</PythonClassifier>
+    <ChimeraXClassifier>ChimeraX :: Tool :: Antibody MSA :: Sequence :: Antibody multiple sequence alignment</ChimeraXClassifier>
+    <ChimeraXClassifier>ChimeraX :: Command :: abmsa :: Sequence :: Control the Antibody MSA tool</ChimeraXClassifier>
+  </Classifiers>
+</BundleInfo>
