@@ -40,6 +40,21 @@ def test_duplicate_structure_chain_is_not_added_twice():
     assert len(workspace.rows) == 1
 
 
+def test_duplicate_rows_are_inserted_in_place_as_independent_fasta_rows():
+    workspace = AlignmentWorkspace()
+    first, _ = workspace.add_row("first", "AC")
+    second, _ = workspace.add_row("second", "DE")
+    first.aligned = "A-C"
+    copies = workspace.duplicate([first.row_id, second.row_id])
+    assert [row.name for row in workspace.rows] == [
+        "first", "first copy", "second", "second copy"
+    ]
+    assert [row.aligned for row in copies] == ["A-C", "DE"]
+    assert all(row.source == RowSource.FASTA for row in copies)
+    copies[0].aligned = "AC-"
+    assert first.aligned == "A-C"
+
+
 def test_stale_alignment_result_is_ignored_and_bad_result_is_rejected():
     workspace = AlignmentWorkspace()
     row, _ = workspace.add_row("one", "AC")

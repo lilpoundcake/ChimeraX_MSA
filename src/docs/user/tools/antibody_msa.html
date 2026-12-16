@@ -11,24 +11,50 @@ Kabat, Chothia, and Martin annotations. Use
 ChimeraX window.</p>
 <p>Use <b>Export Alignment…</b> to save all sequence rows in their current order as
 aligned FASTA. Alignment gaps are preserved; the optional consensus display row is
-not exported.</p>
+not exported. Use <b>Export Picture…</b> to save the complete table—including content
+outside the visible viewport—as PNG or JPEG. The picture retains headers, colors,
+numbering labels, and the consensus row when it is visible. <b>Picture scale</b>
+controls export resolution from 1× to 4×; 2× is the default. PNG is lossless and
+JPEG is saved at high quality.</p>
 <p>Recognized antibody rows are aligned by ANARCII positions in the active scheme;
 heavy and light coordinates are not treated as equivalent. Unnumbered rows are kept
 in a separate locally aligned block.</p>
+<p>Use <b>Align → Sequence</b> for sequence-only alignment or <b>Antibody numbering</b>
+to return to the default. <b>Structure (fit to reference)</b> moves the models using
+MatchMaker before generating alignment columns with Match → Align (5 Å cutoff,
+all pairs). <b>From current superposition</b> uses the existing positions.
+Both structural options require one linked chain per model and no FASTA rows.</p>
 <p>Drag one or more selected sequence rows by the Sequence, Type, or Source cells
 to reorder them, or use the up/down buttons repeatedly; moved rows remain selected
 after each operation. Dragging across residue letters selects letters instead of
 reordering rows. Press <b>Cmd+C</b> on macOS or <b>Ctrl+C</b> elsewhere to copy the
 selected aligned letters as plain text, one line per sequence.</p>
+<p>Press Enter or type while a residue cell is selected to edit it in place. Enter
+an amino-acid letter (or <b>*</b>) to replace the residue, or Space to create a gap.
+Editing detaches a structure-linked row because its residue mapping is no longer
+valid. Select one or more rows and click <b>Duplicate</b> to insert independent copies
+immediately after their originals.</p>
 <h2>Interaction</h2>
+<p>Use <b>File</b> for import and export, <b>Edit</b> for row operations,
+<b>View</b> for numbering and docking, and <b>Color</b> for palettes and structure
+coloring. The bold gold name marks the reference. <b>ID %</b> reports identity
+across the entire alignment, excluding columns where both rows have gaps.</p>
+<p>Press <b>Cmd+F</b> or <b>Ctrl+F</b> and type a motif. Enter or the arrow buttons
+cycle through matches, ignoring case, alignment gaps and line breaks.
+<b>View → Show CDR band</b> labels CDR1, CDR2 and CDR3 where a majority of
+annotated residues agree on the region.</p>
 <p>Selecting aligned residues selects mapped structure residues. Structure selections are
 outlined in the grid. Choose residue-type or CDR coloring and use <b>Apply to Structures</b>
 to color atoms, cartoons, and molecular surfaces. The operation can be undone normally.</p>
-<p>Use <b>Consensus</b> to show or hide the majority-residue row. The
+<p>Disable <b>Wrap alignment</b> to scroll horizontally. Drag the Sequence, Type
+and Source header boundaries to resize the columns (initially 120, 60 and 80 px).
+Use <b>Consensus</b> to show or hide the majority-residue row. The
 <b>Cell width</b> control changes the horizontal scale of residue columns and scales
-the residue font with it. Choose a
-reference sequence and enable <b>Hide matching colors</b> to leave residues identical
-to that reference uncolored. <b>Hide antibody numbers</b> removes the per-residue
+the residue font with it (default width 15 px). <b>Apply to</b> can restrict coloring
+to differences from the reference or consensus, even with consensus hidden.
+Choose <b>None</b> for manual highlights only. <b>Paint selected</b> overrides
+automatic colors until cleared and follows residues across alignment changes.
+<b>Hide antibody numbers</b> removes the per-residue
 scheme labels without hiding sequences, colors, or CDR indicators, and collapses
 the alignment to compact single-line rows.</p>
 <h2>Commands</h2>

@@ -11,6 +11,9 @@ up/down buttons while retaining selection. Dragging residue letters selects them
 and the standard Copy shortcut copies selected aligned sequence text. Cell-width
 scaling also scales the residue font.
 
+The current alignment can be exported as aligned FASTA or as a full-table PNG/JPEG
+image with its displayed colors and antibody-number labels.
+
 Recognized antibody chains are aligned by their ANARCII positions for the active
 IMGT, Kabat, Chothia, or Martin scheme. Heavy and light numbering coordinates are
 kept distinct. Only unnumbered/non-antibody rows use the generic local aligner.

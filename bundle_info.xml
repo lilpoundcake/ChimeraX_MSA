@@ -1,4 +1,4 @@
-<BundleInfo name="ChimeraX-AntibodyMSA" version="0.3.7"
+<BundleInfo name="ChimeraX-AntibodyMSA" version="0.5.0"
             package="chimerax.antibody_msa" minSessionVersion="1"
             maxSessionVersion="1" limitedAPI="3.11">
   <Author>ChimeraX Antibody MSA contributors</Author>
@@ -14,6 +14,8 @@
     <Dependency name="ChimeraX-Core" version="~=1.12"/>
     <Dependency name="ChimeraX-UI" version="~=1.0"/>
     <Dependency name="ChimeraX-Atomic" version="~=1.0"/>
+    <Dependency name="ChimeraX-MatchMaker" version=">=2.0"/>
+    <Dependency name="ChimeraX-MatchAlign" version=">=1.0"/>
     <Dependency name="anarcii" version=">=2.0,&lt;3"/>
   </Dependencies>
   <DataFiles>

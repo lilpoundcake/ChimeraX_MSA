@@ -1,6 +1,7 @@
 """Pure-Python state and sequence/alignment coordinate mapping."""
 
 import re
+from copy import deepcopy
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any
@@ -40,6 +41,21 @@ class WorkspaceRow:
     detached: bool = False
     numbering_error: str | None = None
     annotations: dict[str, list[ResidueAnnotation | None]] = field(default_factory=dict)
+    highlights: dict[int, str] = field(default_factory=dict)
+
+    def replace_symbol(self, column, symbol):
+        """Keep highlights attached to ungapped residues across gap edits."""
+        old = self.aligned[column]
+        if (old == "-") != (symbol == "-"):
+            start = column - self.aligned.count("-", 0, column)
+            delta = 1 if old == "-" else -1
+            self.highlights = {
+                i if i < start else i + delta: color
+                for i, color in self.highlights.items()
+                if delta > 0 or i != start
+            }
+        self.aligned = self.aligned[:column] + symbol + self.aligned[column + 1:]
+        self.sequence = self.aligned.replace("-", "")
 
     def __post_init__(self):
         self.sequence = normalize_sequence(self.sequence)
@@ -49,7 +65,7 @@ class WorkspaceRow:
     def column_to_sequence_index(self, column: int):
         if column < 0 or column >= len(self.aligned) or self.aligned[column] == "-":
             return None
-        return sum(ch != "-" for ch in self.aligned[:column])
+        return column - self.aligned.count("-", 0, column)
 
     def sequence_index_to_column(self, index: int):
         if index < 0:
@@ -91,6 +107,7 @@ class WorkspaceRow:
             "chain_id": self.chain_id,
             "detached": self.detached,
             "numbering_error": self.numbering_error,
+            "highlights": list(self.highlights.items()),
             "annotations": {
                 scheme: [
                     None
@@ -106,6 +123,7 @@ class WorkspaceRow:
     def restore(cls, data):
         data = dict(data)
         annotations = data.pop("annotations", {})
+        data["highlights"] = dict(data.get("highlights", ()))
         data["source"] = RowSource(data.get("source", "fasta"))
         row = cls(**data)
         row.annotations = {
@@ -196,6 +214,33 @@ class AlignmentWorkspace:
         self.rows[:] = [row for row in self.rows if row.row_id not in ids]
         if len(self.rows) != before:
             self.generation += 1
+
+    def duplicate(self, row_ids):
+        """Insert detached copies directly after the requested rows."""
+        wanted = set(row_ids)
+        duplicated = []
+        new_rows = []
+        for row in self.rows:
+            new_rows.append(row)
+            if row.row_id not in wanted:
+                continue
+            copy = WorkspaceRow(
+                self.next_row_id,
+                "%s copy" % row.name,
+                row.sequence,
+                source=RowSource.FASTA,
+                aligned=row.aligned,
+                chain_type=row.chain_type,
+                annotations=deepcopy(row.annotations),
+                highlights=row.highlights.copy(),
+            )
+            self.next_row_id += 1
+            new_rows.append(copy)
+            duplicated.append(copy)
+        if duplicated:
+            self.rows[:] = new_rows
+            self.generation += 1
+        return duplicated
 
     def apply_alignment(self, aligned_by_name, generation=None):
         if generation is not None and generation != self.generation:

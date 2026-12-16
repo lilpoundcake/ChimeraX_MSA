@@ -1,13 +1,19 @@
 """Dockable/floating Antibody MSA user interface."""
 
 import threading
-from collections import defaultdict
+from collections import Counter, defaultdict
 from pathlib import Path
 
 from chimerax.core.tools import ToolInstance
 
+from .display import Layout, identity, motif_hits
 from .palette import CDR_COLORS, AminoPalette, PaletteError
 from .workspace import VALID_SCHEMES, AlignmentWorkspace, RowSource, parse_fasta
+
+CONSENSUS_BAND = "#E6E7E9"
+RULER_BAND = "#F2F2F3"
+BAND_TEXT = "#505258"
+ID_WIDTH = 56
 
 
 def _qt_value(container, legacy_name, scoped_name):
@@ -50,8 +56,8 @@ class AntibodyAlignmentModel:
         from Qt.QtGui import QBrush, QColor
 
         display_role = _qt_value(Qt, "DisplayRole", "ItemDataRole.DisplayRole")
+        edit_role = _qt_value(Qt, "EditRole", "ItemDataRole.EditRole")
         background_role = _qt_value(Qt, "BackgroundRole", "ItemDataRole.BackgroundRole")
-        foreground_role = _qt_value(Qt, "ForegroundRole", "ItemDataRole.ForegroundRole")
         tooltip_role = _qt_value(Qt, "ToolTipRole", "ItemDataRole.ToolTipRole")
         text_alignment_role = _qt_value(
             Qt, "TextAlignmentRole", "ItemDataRole.TextAlignmentRole"
@@ -62,6 +68,7 @@ class AntibodyAlignmentModel:
         item_is_selectable = _qt_value(Qt, "ItemIsSelectable", "ItemFlag.ItemIsSelectable")
         item_is_drag_enabled = _qt_value(Qt, "ItemIsDragEnabled", "ItemFlag.ItemIsDragEnabled")
         item_is_drop_enabled = _qt_value(Qt, "ItemIsDropEnabled", "ItemFlag.ItemIsDropEnabled")
+        item_is_editable = _qt_value(Qt, "ItemIsEditable", "ItemFlag.ItemIsEditable")
         move_action = _qt_value(Qt, "MoveAction", "DropAction.MoveAction")
 
         class Model(QAbstractTableModel):
@@ -71,47 +78,92 @@ class AntibodyAlignmentModel:
                 return (
                     0
                     if parent.isValid()
-                    else len(tool.workspace.rows) + int(tool.show_consensus)
+                    else tool.layout.height
                 )
 
             def columnCount(self, parent=QModelIndex()):
                 if parent.isValid():
                     return 0
-                width = max(
-                    (len(row.aligned) for row in tool.workspace.rows), default=0
-                )
-                return self.META_COLUMNS + width
+                return self.META_COLUMNS + tool.layout.span + 1
+
+            def is_id(self, column):
+                return column == self.META_COLUMNS + tool.layout.span
+
+            def sequence_column(self, index):
+                return tool.layout.column(index.row(), index.column() - self.META_COLUMNS)
+
+            def residue_index(self, row, column):
+                y, x = tool.layout.cell(row, column)
+                return self.index(y, x + self.META_COLUMNS)
 
             def data(self, index, role=display_role):
                 if not index.isValid():
                     return None
                 column = index.column()
-                if tool.show_consensus and index.row() == 0:
+                logical = tool.layout.row(index.row())
+                sequence_column = self.sequence_column(index)
+                if self.is_id(column):
+                    if logical == -2 and role == background_role:
+                        return QBrush(QColor(RULER_BAND))
+                    if logical < 0:
+                        return None
+                    if role == text_alignment_role:
+                        return align_center
+                    if role == display_role:
+                        return "%.1f" % tool.identities[logical]
+                    if role == tooltip_role:
+                        return "Identity to reference over all columns except shared gaps"
+                    return None
+                if logical == -3:
+                    if column == 0 and role == display_role:
+                        return "CDR"
+                    return None
+                if logical == -2:
+                    if role == background_role:
+                        return QBrush(QColor(RULER_BAND))
+                    if role == _qt_value(Qt, "ForegroundRole", "ItemDataRole.ForegroundRole"):
+                        return QBrush(QColor(BAND_TEXT))
+                    if role == display_role and column == 0:
+                        start = tool.layout.column(index.row(), 0)
+                        return "%d–%d" % (start + 1, min(start + tool.layout.span, tool.layout.width))
+                    return None
+                if logical == -1:
+                    if column < self.META_COLUMNS:
+                        if role == background_role:
+                            return QBrush(QColor(CONSENSUS_BAND))
+                        if role == _qt_value(Qt, "ForegroundRole", "ItemDataRole.ForegroundRole"):
+                            return QBrush(QColor(BAND_TEXT))
+                        if role == _qt_value(Qt, "FontRole", "ItemDataRole.FontRole"):
+                            font = tool.table.font()
+                            font.setBold(True)
+                            return font
                     if role == display_role:
                         if column == 0:
                             return "Consensus"
                         if column < self.META_COLUMNS:
                             return ""
-                        sequence = tool.workspace.consensus()
-                        sequence_column = column - self.META_COLUMNS
+                        sequence = tool.consensus
                         return (
                             sequence[sequence_column]
                             if sequence_column < len(sequence)
                             else ""
                         )
                     if role == background_role and column >= self.META_COLUMNS:
-                        sequence = tool.workspace.consensus()
-                        sequence_column = column - self.META_COLUMNS
-                        if sequence_column < len(sequence):
-                            return QBrush(
-                                QColor(tool.palette.color(sequence[sequence_column]))
-                            )
+                        color = tool.consensus_color(sequence_column)
+                        return QBrush(QColor(color)) if color else None
                     if role == text_alignment_role:
                         return align_center
                     return None
-                row_offset = int(tool.show_consensus)
-                row = tool.workspace.rows[index.row() - row_offset]
-                if role == display_role:
+                row = tool.workspace.rows[logical]
+                if column == 0 and row is tool.reference_row():
+                    if role == _qt_value(Qt, "FontRole", "ItemDataRole.FontRole"):
+                        font = tool.table.font()
+                        font.setBold(True)
+                        return font
+                    if role == _qt_value(Qt, "ForegroundRole", "ItemDataRole.ForegroundRole"):
+                        dark = tool.table.palette().base().color().lightness() < 125
+                        return QBrush(QColor("#e4c47d" if dark else "#886014"))
+                if role in (display_role, edit_role):
                     if column == 0:
                         return row.name
                     if column == 1:
@@ -122,44 +174,24 @@ class AntibodyAlignmentModel:
                         if row.numbering_error:
                             return "Unnumbered"
                         return row.source.value.title()
-                    sequence_column = column - self.META_COLUMNS
                     return (
                         row.aligned[sequence_column]
                         if sequence_column < len(row.aligned)
                         else ""
                     )
                 if column >= self.META_COLUMNS:
-                    sequence_column = column - self.META_COLUMNS
                     symbol = (
                         row.aligned[sequence_column]
                         if sequence_column < len(row.aligned)
                         else ""
                     )
-                    annotation = row.annotation_at_column(
-                        tool.workspace.scheme, sequence_column
-                    )
                     if role == background_role and symbol:
-                        if (
-                            tool.workspace.color_mode == "residue"
-                            and tool.hide_reference_colors
-                        ):
-                            reference = tool.reference_row()
-                            if (
-                                reference is not None
-                                and sequence_column < len(reference.aligned)
-                                and reference.aligned[sequence_column] == symbol
-                            ):
-                                return QBrush(QColor("#ffffff"))
-                        if tool.workspace.color_mode == "cdr":
-                            if annotation and annotation.region in CDR_COLORS:
-                                return QBrush(QColor(CDR_COLORS[annotation.region]))
-                            return QBrush(QColor("#ffffff"))
-                        return QBrush(QColor(tool.palette.color(symbol)))
-                    if role == foreground_role and symbol:
-                        return QBrush(QColor("#111111"))
+                        color = tool.residue_color(row, sequence_column)
+                        return QBrush(QColor(color)) if color else None
                     if role == text_alignment_role:
                         return align_center
                     if role == tooltip_role and symbol:
+                        annotation = row.annotation_at_column(tool.workspace.scheme, sequence_column)
                         details = [
                             "%s; alignment column %d" % (row.name, sequence_column + 1)
                         ]
@@ -176,26 +208,74 @@ class AntibodyAlignmentModel:
                         return "; ".join(details)
                 return None
 
+            def setData(self, index, value, role=edit_role):
+                if role != edit_role or not index.isValid():
+                    return False
+                row_index = tool._workspace_row_index(index.row())
+                sequence_column = self.sequence_column(index)
+                if row_index is None or index.column() < self.META_COLUMNS or self.is_id(index.column()):
+                    return False
+                row = tool.workspace.rows[row_index]
+                if sequence_column >= len(row.aligned):
+                    return False
+                text = str(value)
+                symbol = "-" if not text or text.isspace() else text.strip().upper()
+                if len(symbol) != 1 or (symbol != "-" and symbol != "*" and not symbol.isalpha()):
+                    tool._status("Enter one amino-acid letter, * or Space for a gap.")
+                    return False
+                aligned = row.aligned[:sequence_column] + symbol + row.aligned[sequence_column + 1 :]
+                sequence = aligned.replace("-", "")
+                if not sequence:
+                    tool._status("A sequence cannot consist entirely of gaps.")
+                    return False
+                if aligned == row.aligned:
+                    return True
+                row.replace_symbol(sequence_column, symbol)
+                row.chain = None
+                row.residues = []
+                row.detached = True
+                row.source = RowSource.FASTA
+                row.model_id = None
+                row.chain_id = None
+                row.chain_type = None
+                row.annotations = {}
+                row.numbering_error = "Edited; numbering needs refresh"
+                tool.workspace.generation += 1
+                self.dataChanged.emit(index, index)
+                tool._sequence_edited(row)
+                return True
+
             def headerData(self, section, orientation, role=display_role):
                 if role != display_role:
                     return None
                 if orientation == horizontal:
+                    if self.is_id(section):
+                        return "ID %"
                     if section < self.META_COLUMNS:
                         return ("Sequence", "Type", "Source")[section]
                     column = section - self.META_COLUMNS
-                    return str(column + 1) if column % 10 == 0 else ""
+                    if not tool.layout.wrap and column % 10 == 0:
+                        return str(column + 1)
+                    return ""
                 return str(section + 1)
 
             def flags(self, index):
                 if not index.isValid():
                     return item_is_drop_enabled
                 flags = item_is_enabled | item_is_selectable
+                if self.is_id(index.column()) or tool.layout.row(index.row()) <= -2 or (
+                    index.column() >= self.META_COLUMNS
+                    and self.sequence_column(index) >= tool.layout.width
+                ):
+                    return item_is_enabled
                 if tool._workspace_row_index(index.row()) is not None:
                     # Residue cells must remain available for click-and-drag
                     # range selection.  Rows are draggable only by their
                     # Sequence/Type/Source cells.
                     if index.column() < self.META_COLUMNS:
                         flags |= item_is_drag_enabled
+                    else:
+                        flags |= item_is_editable
                     flags |= item_is_drop_enabled
                 return flags
 
@@ -238,11 +318,13 @@ class AntibodyAlignmentModel:
                 if view_row < 0:
                     destination = len(tool.workspace.rows)
                 else:
-                    destination = max(0, view_row - int(tool.show_consensus))
+                    destination = (len(tool.workspace.rows) if view_row >= self.rowCount()
+                                   else max(0, tool.layout.row(view_row)))
                 return tool.move_rows_to(row_ids, destination)
 
-            def reset(self):
+            def reset(self, layout):
                 self.beginResetModel()
+                tool.layout = layout
                 self.endResetModel()
 
         # QAbstractTableModel expects a QObject parent.  AntibodyMSATool is a
@@ -258,42 +340,87 @@ class AntibodyCellDelegate:
     def create(tool):
         from Qt.QtCore import Qt
         from Qt.QtGui import QColor, QPen
-        from Qt.QtWidgets import QStyledItemDelegate
+        from Qt.QtWidgets import QStyledItemDelegate, QStyle
 
         align_center = _qt_value(Qt, "AlignCenter", "AlignmentFlag.AlignCenter")
 
         class Delegate(QStyledItemDelegate):
             def paint(self, painter, option, index):
-                if index.column() < tool.table_model.META_COLUMNS or (
-                    tool.show_consensus and index.row() == 0
-                ):
+                if index.column() < tool.table_model.META_COLUMNS or tool.table_model.is_id(index.column()):
                     return super().paint(painter, option, index)
-                row = tool.workspace.rows[index.row() - int(tool.show_consensus)]
-                sequence_column = index.column() - tool.table_model.META_COLUMNS
+                logical = tool.layout.row(index.row())
+                sequence_column = tool.table_model.sequence_column(index)
+                if logical == -3:
+                    if sequence_column >= len(tool.cdr_regions):
+                        return
+                    region = tool.cdr_regions[sequence_column]
+                    if region:
+                        painter.save()
+                        painter.setClipRect(option.rect)
+                        painter.fillRect(option.rect, QColor(CDR_COLORS[region]))
+                        painter.setPen(QColor("#302933"))
+                        if option.rect.width() >= painter.fontMetrics().horizontalAdvance(region):
+                            painter.drawText(option.rect, align_center, region)
+                        painter.restore()
+                    return
+                if logical == -2:
+                    painter.save()
+                    painter.fillRect(option.rect, QColor(RULER_BAND))
+                    painter.setPen(QColor(BAND_TEXT))
+                    painter.setClipRect(option.rect)
+                    # Draw each visible slice of a multi-digit label in its own cell.
+                    start = sequence_column - (sequence_column % tool.layout.span)
+                    tick = ((sequence_column + 6) // 10) * 10
+                    if start < tick <= min(start + tool.layout.span, tool.layout.width):
+                        shift = (tick - sequence_column - 1) * tool.column_width
+                        rect = option.rect.translated(shift, 0)
+                        center = rect.center().x()
+                        painter.drawLine(center, rect.bottom() - 3, center, rect.bottom())
+                        label = str(tick)
+                        half = painter.fontMetrics().horizontalAdvance(label) // 2 + 1
+                        left = rect.left() - (tick - start - 1) * tool.column_width
+                        right = left + tool.layout.span * tool.column_width
+                        offset = max(left + half, min(center, right - half)) - center
+                        label_rect = rect.translated(offset, -2).adjusted(-half, 0, half, 0)
+                        painter.drawText(label_rect, align_center, label)
+                    painter.restore()
+                    return
+                row = tool.workspace.rows[logical] if logical >= 0 else None
                 annotation = row.annotation_at_column(
                     tool.workspace.scheme, sequence_column
-                )
+                ) if row else None
                 main_option = type(option)(option)
-                if tool.show_numbering:
+                if tool.show_numbering and row:
                     main_option.rect.setBottom(
                         option.rect.top() + int(option.rect.height() * 0.62)
                     )
-                super().paint(painter, main_option, index)
+                painter.save()
+                painter.setClipRect(option.rect)
+                brush = index.data(_qt_value(Qt, "BackgroundRole", "ItemDataRole.BackgroundRole"))
+                if brush:
+                    painter.fillRect(option.rect, brush)
+                ink = (QColor("white" if brush.color().lightness() < 125 else "#111111")
+                       if brush else option.palette.text().color())
+                painter.setPen(ink)
+                painter.drawText(main_option.rect, align_center, index.data() or "")
+                if logical == -1:
+                    painter.setPen(QPen(QColor(CONSENSUS_BAND), 1))
+                    painter.drawLine(option.rect.bottomLeft(), option.rect.bottomRight())
                 if annotation:
-                    painter.save()
                     if tool.show_numbering:
                         small = painter.font()
                         small.setPixelSize(
                             max(2, round(tool._scaled_font_pixels() * 0.65))
                         )
                         painter.setFont(small)
-                        painter.setPen(QColor("#333333"))
+                        painter.setPen(ink)
                         label_rect = option.rect.adjusted(
                             0, int(option.rect.height() * 0.55), 0, -1
                         )
                         painter.drawText(label_rect, align_center, annotation.label)
                     if (
                         tool.workspace.color_mode == "residue"
+                        and tool.apply_to != "none"
                         and annotation.region in CDR_COLORS
                     ):
                         painter.setPen(
@@ -305,7 +432,13 @@ class AntibodyCellDelegate:
                         painter.drawLine(
                             option.rect.bottomLeft(), option.rect.bottomRight()
                         )
-                    painter.restore()
+                if option.state & QStyle.StateFlag.State_Selected:
+                    background = brush.color() if brush else option.palette.base().color()
+                    border = QColor("#444444" if background.lightness() >= 125 else "#dddddd")
+                    border.setAlpha(165)
+                    painter.setPen(QPen(border, 1))
+                    painter.drawRect(option.rect.adjusted(1, 1, -1, -1))
+                painter.restore()
 
         return Delegate(tool.table)
 
@@ -353,8 +486,17 @@ class AntibodyMSATool(ToolInstance):
         self.palette = palette or self._default_palette()
         self.show_consensus = True
         self.show_numbering = True
-        self.column_width = 34
-        self.hide_reference_colors = False
+        self.column_width = 15
+        self.meta_widths = [120, 60, 80]
+        self.layout = Layout(0, 0, 1, True, True)
+        self.consensus = ""
+        self.identities = []
+        self.cdr_regions = []
+        self._find_index = -1
+        self.apply_to = "all"
+        self._alignment_request = 0
+        self._alignment_mode = "numbering"
+        self.picture_scale = 2
         self._numbering_engine = None
         self._numbering_lock = threading.Lock()
         self._alignment_lock = threading.Lock()
@@ -388,13 +530,16 @@ class AntibodyMSATool(ToolInstance):
         return AminoPalette.from_file(path)
 
     def _build_ui(self):
-        from Qt.QtCore import Qt
+        from Qt.QtCore import Qt, QTimer
         from Qt.QtGui import QKeySequence, QShortcut
         from Qt.QtWidgets import (
             QAbstractItemView,
             QCheckBox,
             QComboBox,
             QHBoxLayout,
+            QHeaderView,
+            QLineEdit,
+            QMenuBar,
             QLabel,
             QPushButton,
             QSpinBox,
@@ -414,12 +559,12 @@ class AntibodyMSATool(ToolInstance):
         source_controls = QHBoxLayout()
         display_controls = QHBoxLayout()
         reference_controls = QHBoxLayout()
-        active_controls = source_controls
         self._control_count = 0
 
         def button(label, callback, tip=None):
             widget = QPushButton(label)
-            widget.clicked.connect(callback)
+            if callback is not None:
+                widget.clicked.connect(callback)
             if tip:
                 widget.setToolTip(tip)
             active_controls.addWidget(widget)
@@ -432,18 +577,68 @@ class AntibodyMSATool(ToolInstance):
         self.empty_banner.setStyleSheet("font-weight: bold; padding: 4px;")
         outer.addWidget(self.empty_banner)
 
-        button("Add Selected", self.add_selected_chains)
-        button("Add Open Chains…", self.show_chain_picker)
-        button("Import FASTA…", self.import_fasta_dialog)
-        button("Export Alignment…", self.export_alignment_dialog)
-        button("Remove", self.remove_selected_rows)
-        button("↑", lambda: self.move_selected_rows(-1), "Move selected rows up")
-        button("↓", lambda: self.move_selected_rows(1), "Move selected rows down")
-        button("Realign", self.realign)
-        source_controls.addStretch(1)
+        bar = QMenuBar(self.tool_window.ui_area)
+        bar.setNativeMenuBar(False)
+        source_controls.addWidget(bar)
+        file_menu, edit, select, view, align, colors = [
+            bar.addMenu(name) for name in ("File", "Edit", "Select", "View", "Align", "Color")
+        ]
+
+        def action(menu, label, callback):
+            item = menu.addAction(label)
+            item.triggered.connect(lambda checked=False: callback())
+            self._control_count += 1
+            return item
+
+        action(file_menu, "Add Selected", self.add_selected_chains)
+        action(file_menu, "Add Open Chains…", self.show_chain_picker)
+        action(file_menu, "Import FASTA…", self.import_fasta_dialog)
+        file_menu.addSeparator()
+        action(file_menu, "Export Alignment…", self.export_alignment_dialog)
+        action(file_menu, "Export Picture…", self.export_picture_dialog)
+        action(edit, "Copy", self.copy_selected_sequences)
+        action(edit, "Duplicate", self.duplicate_selected_rows)
+        action(edit, "Remove", self.remove_selected_rows)
+        edit.addSeparator()
+        action(edit, "Move up", lambda: self.move_selected_rows(-1))
+        action(edit, "Move down", lambda: self.move_selected_rows(1))
+        action(select, "Find…", self.focus_find)
+        action(select, "Next match", self.find_motif)
+        action(select, "Previous match", lambda: self.find_motif(-1))
+        action(select, "Clear selection", lambda: self.table.clearSelection())
+        self.cdr_action = view.addAction("Show CDR band")
+        self.cdr_action.setCheckable(True)
+        self.cdr_action.setChecked(True)
+        self.cdr_action.toggled.connect(lambda _: self._reflow())
+        self.hide_numbers_button = view.addAction("Hide antibody numbers")
+        self.hide_numbers_button.setCheckable(True)
+        self.hide_numbers_button.toggled.connect(self.set_numbers_hidden)
+        action(view, "Float / Dock", self.toggle_floating)
+        action(colors, "Load Palette…", self.load_palette_dialog)
+        action(colors, "Apply to Structures", self.apply_colors_to_structures)
+        action(colors, "Clear all highlights", self.clear_highlights)
+        for label, method in (
+            ("Antibody numbering", "numbering"), ("Sequence", "sequence"),
+            ("Structure (fit to reference)", "fit"),
+            ("From current superposition", "current"),
+        ):
+            action(align, label, lambda method=method: self.realign(method))
+        self.find_edit = QLineEdit()
+        self.find_edit.setPlaceholderText("Find motif…")
+        self.find_edit.setClearButtonEnabled(True)
+        self.find_edit.textChanged.connect(self._reset_find)
+        self.find_edit.returnPressed.connect(self.find_motif)
+        self.find_shortcut = QShortcut(QKeySequence.Find, self.tool_window.ui_area)
+        self.find_shortcut.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
+        self.find_shortcut.activated.connect(self.focus_find)
+        source_controls.addWidget(self.find_edit, 1)
+        self.find_count = QLabel()
+        source_controls.addWidget(self.find_count)
+        active_controls = source_controls
+        button("‹", lambda: self.find_motif(-1), "Previous match").setFixedWidth(30)
+        button("›", lambda: self.find_motif(), "Next match").setFixedWidth(30)
         outer.addLayout(source_controls)
 
-        active_controls = display_controls
         display_controls.addWidget(QLabel("Scheme:"))
         self.scheme_combo = QComboBox()
         self.scheme_combo.addItems([scheme.upper() for scheme in VALID_SCHEMES])
@@ -460,13 +655,15 @@ class AntibodyMSATool(ToolInstance):
             lambda index: self.set_color_mode("cdr" if index else "residue")
         )
         display_controls.addWidget(self.color_combo)
-        button("Load Palette…", self.load_palette_dialog)
-        button("Apply to Structures", self.apply_colors_to_structures)
-        button(
-            "Float / Dock",
-            self.toggle_floating,
-            "Detach or redock this live tool window",
-        )
+        display_controls.addWidget(QLabel("Apply to:"))
+        self.apply_combo = QComboBox()
+        for label, mode in (
+            ("All residues", "all"), ("Differing from reference", "reference"),
+            ("Differing from consensus", "consensus"), ("None", "none"),
+        ):
+            self.apply_combo.addItem(label, mode)
+        self.apply_combo.currentIndexChanged.connect(self._apply_changed)
+        display_controls.addWidget(self.apply_combo)
         display_controls.addStretch(1)
         outer.addLayout(display_controls)
 
@@ -474,18 +671,15 @@ class AntibodyMSATool(ToolInstance):
         self.consensus_checkbox.setChecked(self.show_consensus)
         self.consensus_checkbox.toggled.connect(self.set_consensus_visible)
         reference_controls.addWidget(self.consensus_checkbox)
-        self.hide_numbers_button = QPushButton("Hide antibody numbers")
-        self.hide_numbers_button.setCheckable(True)
-        self.hide_numbers_button.toggled.connect(self.set_numbers_hidden)
-        reference_controls.addWidget(self.hide_numbers_button)
         reference_controls.addWidget(QLabel("Reference:"))
         self.reference_combo = QComboBox()
-        self.reference_combo.currentIndexChanged.connect(lambda _index: self._refresh())
+        self.reference_combo.setMaximumWidth(195)
+        self.reference_combo.currentIndexChanged.connect(self._reference_changed)
         reference_controls.addWidget(self.reference_combo)
-        self.hide_matches_button = QPushButton("Hide matching colors")
-        self.hide_matches_button.setCheckable(True)
-        self.hide_matches_button.toggled.connect(self.set_hide_reference_colors)
-        reference_controls.addWidget(self.hide_matches_button)
+        self.wrap_checkbox = QCheckBox("Wrap alignment")
+        self.wrap_checkbox.setChecked(True)
+        self.wrap_checkbox.toggled.connect(lambda _: self._reflow())
+        reference_controls.addWidget(self.wrap_checkbox)
         reference_controls.addWidget(QLabel("Cell width:"))
         self.scale_spin = QSpinBox()
         self.scale_spin.setRange(6, 80)
@@ -493,10 +687,39 @@ class AntibodyMSATool(ToolInstance):
         self.scale_spin.setValue(self.column_width)
         self.scale_spin.valueChanged.connect(self.set_column_width)
         reference_controls.addWidget(self.scale_spin)
+        reference_controls.addWidget(QLabel("Picture scale:"))
+        self.picture_scale_spin = QSpinBox()
+        self.picture_scale_spin.setRange(1, 4)
+        self.picture_scale_spin.setSuffix("×")
+        self.picture_scale_spin.setValue(self.picture_scale)
+        self.picture_scale_spin.valueChanged.connect(self.set_picture_scale)
+        reference_controls.addWidget(self.picture_scale_spin)
         reference_controls.addStretch(1)
         outer.addLayout(reference_controls)
 
-        self.table = QTableView()
+        active_controls = QHBoxLayout()
+        active_controls.addWidget(QLabel("Paint selected:"))
+        for color in ("#ff5858", "#ff9f43", "#ffeb55", "#86eb68", "#4ddac8",
+                      "#50baff", "#9773ff", "#ff78c5"):
+            swatch = button("", lambda checked=False, c=color: self.paint_selected(c), color)
+            swatch.setFixedSize(21, 21)
+            swatch.setStyleSheet("background: %s; border: 1px solid #888;" % color)
+        button("Custom…", self.choose_highlight)
+        button("Clear selected", lambda: self.paint_selected(None))
+        active_controls.addStretch(1)
+        outer.addLayout(active_controls)
+
+        self.reflow_timer = QTimer(self.tool_window.ui_area)
+        self.reflow_timer.setSingleShot(True)
+        self.reflow_timer.timeout.connect(self._reflow)
+        tool = self
+
+        class Table(QTableView):
+            def resizeEvent(self, event):
+                super().resizeEvent(event)
+                tool.reflow_timer.start(0)
+
+        self.table = Table()
         self.table_model = AntibodyAlignmentModel.create(self)
         self.table.setModel(self.table_model)
         self.table.setItemDelegate(AntibodyCellDelegate.create(self))
@@ -508,6 +731,16 @@ class AntibodyMSATool(ToolInstance):
         )
         self.table.setSelectionBehavior(selection_behavior)
         self.table.setSelectionMode(extended_selection)
+        edit_key = _qt_value(
+            QAbstractItemView, "EditKeyPressed", "EditTrigger.EditKeyPressed"
+        )
+        any_key = _qt_value(
+            QAbstractItemView, "AnyKeyPressed", "EditTrigger.AnyKeyPressed"
+        )
+        double_click = _qt_value(
+            QAbstractItemView, "DoubleClicked", "EditTrigger.DoubleClicked"
+        )
+        self.table.setEditTriggers(edit_key | any_key | double_click)
         self.table.setDragEnabled(True)
         self.table.setAcceptDrops(True)
         self.table.setDropIndicatorShown(True)
@@ -519,12 +752,15 @@ class AntibodyMSATool(ToolInstance):
         )
         self.table.setAlternatingRowColors(False)
         self.table.verticalHeader().setMinimumSectionSize(4)
-        self.table.verticalHeader().setDefaultSectionSize(38)
-        self.table.horizontalHeader().setMinimumSectionSize(4)
-        self.table.horizontalHeader().setDefaultSectionSize(34)
-        self.table.setColumnWidth(0, 180)
-        self.table.setColumnWidth(1, 55)
-        self.table.setColumnWidth(2, 85)
+        self.table.verticalHeader().hide()
+        self.table.setShowGrid(False)
+        header = self.table.horizontalHeader()
+        header.setMinimumSectionSize(4)
+        header.setSectionResizeMode(QHeaderView.ResizeMode.Fixed)
+        for i, width in enumerate(self.meta_widths):
+            header.setSectionResizeMode(i, QHeaderView.ResizeMode.Interactive)
+            header.resizeSection(i, width)
+        header.sectionResized.connect(self._meta_resized)
         self.table.selectionModel().selectionChanged.connect(
             self._table_selection_changed
         )
@@ -564,8 +800,55 @@ class AntibodyMSATool(ToolInstance):
         for index in self.table.selectionModel().selectedIndexes():
             row_index = self._workspace_row_index(index.row())
             if row_index is not None:
-                selected.append((self.workspace.rows[row_index].row_id, index.column()))
+                column = index.column()
+                if column >= self.table_model.META_COLUMNS:
+                    column = self.table_model.sequence_column(index) + self.table_model.META_COLUMNS
+                selected.append((self.workspace.rows[row_index].row_id, column))
         return selected
+
+    def focus_find(self):
+        self.find_edit.setFocus()
+        self.find_edit.selectAll()
+
+    def _reset_find(self, *_):
+        self._find_index = -1
+        self.find_count.clear()
+
+    def find_motif(self, direction=1):
+        from Qt.QtCore import QItemSelection, QItemSelectionModel
+        from Qt.QtWidgets import QAbstractItemView
+
+        motif = "".join(self.find_edit.text().upper().split()).replace("-", "")
+        if not motif:
+            self.focus_find()
+            return
+        hits = list(motif_hits(self.workspace.rows, motif))
+        if not hits:
+            self.find_count.setText("0/0")
+            self._status("No matching residues.")
+            return
+        if self._find_index < 0:
+            self._find_index = 0 if direction > 0 else len(hits) - 1
+        else:
+            self._find_index = (self._find_index + direction) % len(hits)
+        i, start = hits[self._find_index]
+        row = self.workspace.rows[i]
+        column = row.sequence_index_to_column(start)
+        first = self.table_model.residue_index(i, column)
+        selection = QItemSelection()
+        remaining = len(motif)
+        for offset in range(column, len(row.aligned)):
+            if row.aligned[offset] == "-":
+                continue
+            index = self.table_model.residue_index(i, offset)
+            selection.select(index, index)
+            remaining -= 1
+            if not remaining:
+                break
+        self.table.selectionModel().select(selection, QItemSelectionModel.SelectionFlag.ClearAndSelect)
+        self.table.scrollTo(first, QAbstractItemView.ScrollHint.PositionAtCenter)
+        self.find_count.setText("%d/%d" % (self._find_index + 1, len(hits)))
+        self._status("%s · residues %d–%d" % (row.name, start + 1, start + len(motif)))
 
     def selected_sequence_text(self):
         """Return selected aligned characters, one line per sequence row."""
@@ -580,7 +863,7 @@ class AntibodyMSATool(ToolInstance):
                 whole_rows.add(row_id)
             else:
                 columns_by_row[row_id].add(
-                    index.column() - self.table_model.META_COLUMNS
+                    self.table_model.sequence_column(index)
                 )
         lines = []
         for row in self.workspace.rows:
@@ -622,62 +905,189 @@ class AntibodyMSATool(ToolInstance):
         try:
             for row_id, column in selected:
                 row = row_by_id.get(row_id)
-                if row is not None and column < self.table_model.columnCount():
-                    selection.select(
-                        self.table_model.index(row + int(self.show_consensus), column),
-                        select_flag,
-                    )
+                if row is None or not self.layout.span:
+                    continue
+                offset = column - self.table_model.META_COLUMNS
+                if offset < 0:
+                    y, _ = self.layout.cell(row, 0)
+                    selection.select(self.table_model.index(y, column), select_flag)
+                elif offset < self.layout.width:
+                    selection.select(self.table_model.residue_index(row, offset), select_flag)
         finally:
             self._updating_selection = False
 
-    def _refresh(self, *, preserve_selection=False):
+    def _meta_resized(self, section, old, size):
+        if 0 <= section < len(self.meta_widths) and size > 0:
+            self.meta_widths[section] = size
+            self.reflow_timer.start(0)
+
+    def _reflow(self, *, force=False, preserve_selection=True):
+        available = self.table.viewport().width() - sum(self.meta_widths) - ID_WIDTH
+        layout = Layout(len(self.workspace.rows), len(self.consensus),
+                        max(1, available // self.column_width), self.show_consensus,
+                        self.wrap_checkbox.isChecked(),
+                        self.cdr_action.isChecked() and any(self.cdr_regions))
+        if not force and layout == self.layout:
+            return
         selected = self._selected_cells() if preserve_selection else []
-        self.table_model.reset()
-        self._refresh_reference_combo()
-        self.empty_banner.setVisible(not self.workspace.rows)
-        self.table.setColumnWidth(0, 180)
-        self.table.setColumnWidth(1, 55)
-        self.table.setColumnWidth(2, 85)
+        self.table.clearSpans()
+        self.table.setColumnWidth(self.table_model.columnCount() - 1, self.column_width)
+        self.table_model.reset(layout)
+        self.table.setColumnWidth(self.table_model.columnCount() - 1, ID_WIDTH)
+        if layout.cdr:
+            self._span_cdr_blocks()
         self._restore_selected_cells(selected)
+
+    def _span_cdr_blocks(self):
+        from itertools import groupby
+        for start in range(0, self.layout.width, self.layout.span):
+            y = start // self.layout.span * self.layout.stride + int(self.layout.wrap)
+            x = self.table_model.META_COLUMNS
+            for region, group in groupby(self.cdr_regions[start:start + self.layout.span]):
+                size = sum(1 for _ in group)
+                if region and size > 1:
+                    self.table.setSpan(y, x, 1, size)
+                x += size
+
+    def _reference_changed(self, *_):
+        reference = self.reference_row()
+        self.identities = [
+            identity(row.aligned, reference.aligned) if reference else 0
+            for row in self.workspace.rows
+        ]
+        self.table.viewport().update()
+
+    def _update_columns(self):
+        self.consensus = self.workspace.consensus()
+        self.cdr_regions = self._cdr_regions()
+        self._reference_changed()
+        self._reset_find()
+
+    def _refresh(self, *, preserve_selection=False):
+        self._refresh_reference_combo()
+        self._update_columns()
+        self.empty_banner.setVisible(not self.workspace.rows)
+        self._reflow(force=True, preserve_selection=preserve_selection)
 
     def toggle_floating(self):
         self.tool_window.floating = not self.tool_window.floating
 
     def set_consensus_visible(self, visible):
         self.show_consensus = bool(visible)
-        self._refresh()
+        self._reflow()
 
     def set_numbers_hidden(self, hidden):
         self.show_numbering = not bool(hidden)
         self._update_row_height()
-        self._refresh()
+        self.table.viewport().update()
 
     def _update_row_height(self):
         font_pixels = self._scaled_font_pixels()
         if self.show_numbering:
-            height = max(9, round(self.column_width * 1.15))
+            height = max(10, round(font_pixels * 2.1))
         else:
-            height = max(6, self.column_width)
+            height = max(14, round(self.column_width * 1.35))
         self.table.verticalHeader().setDefaultSectionSize(height)
 
     def _scaled_font_pixels(self):
-        return max(3, round(self.column_width * 0.5))
+        return max(4, round(self.column_width * 0.78))
 
     def set_column_width(self, pixels):
         self.column_width = int(pixels)
         header = self.table.horizontalHeader()
+        widths = self.meta_widths.copy()
         header.setDefaultSectionSize(self.column_width)
+        for i, width in enumerate(widths):
+            header.resizeSection(i, width)
         font = self.table.font()
         font.setPixelSize(self._scaled_font_pixels())
         self.table.setFont(font)
         self._update_row_height()
-        self._refresh()
-        for column in range(self.table_model.META_COLUMNS, self.table_model.columnCount()):
-            self.table.setColumnWidth(column, self.column_width)
+        self._refresh(preserve_selection=True)
 
-    def set_hide_reference_colors(self, hide):
-        self.hide_reference_colors = bool(hide)
-        self._refresh()
+    def set_picture_scale(self, scale):
+        self.picture_scale = max(1, min(4, int(scale)))
+
+    def _apply_changed(self, index):
+        self.apply_to = self.apply_combo.itemData(index)
+        self.table.viewport().update()
+
+    def consensus_color(self, column):
+        """Only Colors controls the consensus; Apply to filters sequence rows."""
+        if column >= len(self.consensus) or self.consensus[column] == "-":
+            return None
+        if self.workspace.color_mode == "residue":
+            return self.palette.color(self.consensus[column])
+        return CDR_COLORS.get(self.cdr_regions[column])
+
+    def _cdr_regions(self):
+        counts = defaultdict(Counter)
+        for row in self.workspace.rows:
+            annotations = row.annotations.get(self.workspace.scheme)
+            if not annotations:
+                continue
+            columns = (i for i, symbol in enumerate(row.aligned) if symbol != "-")
+            for column, annotation in zip(columns, annotations):
+                if annotation:
+                    counts[column][annotation.region] += 1
+        result = [None] * len(self.consensus)
+        for column, regions in counts.items():
+            region, count = regions.most_common(1)[0]
+            if count * 2 > regions.total() and region in CDR_COLORS:
+                result[column] = region
+        return result
+
+    def residue_color(self, row, column):
+        index = row.column_to_sequence_index(column)
+        if index is None:
+            return None
+        if index in row.highlights:
+            return row.highlights[index]
+        if self.apply_to == "none":
+            return None
+        symbol = row.aligned[column]
+        if self.apply_to == "consensus" and self.consensus[column] == symbol:
+            return None
+        if self.apply_to == "reference":
+            reference = self.reference_row()
+            if reference and reference.aligned[column:column + 1] == symbol:
+                return None
+        if self.workspace.color_mode == "cdr":
+            annotation = row.annotation_at_column(self.workspace.scheme, column)
+            return CDR_COLORS.get(annotation.region) if annotation else None
+        return self.palette.color(symbol)
+
+    def choose_highlight(self):
+        from Qt.QtWidgets import QColorDialog
+        color = QColorDialog.getColor(parent=self.table)
+        if color.isValid():
+            self.paint_selected(color.name())
+
+    def paint_selected(self, color):
+        selected = defaultdict(set)
+        for row_id, column in self._selected_cells():
+            selected[row_id].add(column - self.table_model.META_COLUMNS)
+        count = 0
+        for row in self.workspace.rows:
+            columns = selected.get(row.row_id)
+            if not columns:
+                continue
+            indices = (range(len(row.sequence)) if min(columns) < 0 else
+                       (row.column_to_sequence_index(c) for c in columns))
+            for i in indices:
+                if i is not None:
+                    if color:
+                        row.highlights[i] = color
+                    else:
+                        row.highlights.pop(i, None)
+                    count += 1
+        self.table.viewport().update()
+        self._status("Updated %d residues." % count if count else "Select residues to paint.")
+
+    def clear_highlights(self):
+        for row in self.workspace.rows:
+            row.highlights.clear()
+        self.table.viewport().update()
 
     def reference_row(self):
         row_id = self.reference_combo.currentData() if hasattr(self, "reference_combo") else None
@@ -696,7 +1106,9 @@ class AntibodyMSATool(ToolInstance):
         self.reference_combo.blockSignals(False)
 
     def _workspace_row_index(self, view_row):
-        row = view_row - int(self.show_consensus)
+        if not 0 <= view_row < self.layout.height:
+            return None
+        row = self.layout.row(view_row)
         return row if 0 <= row < len(self.workspace.rows) else None
 
     def add_chains(self, chains, *, realign=True):
@@ -850,6 +1262,86 @@ class AntibodyMSATool(ToolInstance):
             except (OSError, ValueError) as error:
                 self._status("Could not export alignment: %s" % error, log=True)
 
+    def export_picture(self, path):
+        if not self.workspace.rows:
+            raise ValueError("the alignment has no sequence rows")
+        from Qt.QtCore import QPoint, Qt
+        from Qt.QtGui import QColor, QImage, QPainter
+
+        table = self.table
+        width = (
+            sum(table.columnWidth(column) for column in range(self.table_model.columnCount()))
+            + table.frameWidth() * 2
+        )
+        height = (
+            table.horizontalHeader().height()
+            + sum(table.rowHeight(row) for row in range(self.table_model.rowCount()))
+            + table.frameWidth() * 2
+        )
+        scale = self.picture_scale
+        output_width, output_height = width * scale, height * scale
+        if (
+            output_width > 32767
+            or output_height > 32767
+            or output_width * output_height > 200_000_000
+        ):
+            raise ValueError(
+                "the full alignment image is too large; reduce Picture scale, Cell width, "
+                "or hide numbering"
+            )
+
+        old_size = table.size()
+        old_horizontal_policy = table.horizontalScrollBarPolicy()
+        old_vertical_policy = table.verticalScrollBarPolicy()
+        scroll_off = _qt_value(Qt, "ScrollBarAlwaysOff", "ScrollBarPolicy.ScrollBarAlwaysOff")
+        try:
+            table.setHorizontalScrollBarPolicy(scroll_off)
+            table.setVerticalScrollBarPolicy(scroll_off)
+            table.resize(width, height)
+            image = QImage(
+                output_width,
+                output_height,
+                _qt_value(QImage, "Format_ARGB32", "Format.Format_ARGB32"),
+            )
+            image.fill(QColor("white"))
+            painter = QPainter(image)
+            try:
+                painter.scale(scale, scale)
+                table.render(painter, QPoint())
+            finally:
+                painter.end()
+        finally:
+            table.resize(old_size)
+            table.setHorizontalScrollBarPolicy(old_horizontal_policy)
+            table.setVerticalScrollBarPolicy(old_vertical_policy)
+
+        output = Path(path)
+        suffix = output.suffix.lower()
+        image_format = "JPEG" if suffix in (".jpg", ".jpeg") else "PNG"
+        quality = 95 if image_format == "JPEG" else -1
+        if not image.save(str(output), image_format, quality):
+            raise OSError("Qt could not write %s" % output)
+        self._status(
+            "Exported alignment picture (%d × %d px, %d× quality) to %s."
+            % (output_width, output_height, scale, output.name)
+        )
+        return output
+
+    def export_picture_dialog(self):
+        from Qt.QtWidgets import QFileDialog
+
+        path, _ = QFileDialog.getSaveFileName(
+            self.tool_window.ui_area,
+            "Export Alignment Picture",
+            "antibody_alignment.png",
+            "PNG image (*.png);;JPEG image (*.jpg *.jpeg)",
+        )
+        if path:
+            try:
+                self.export_picture(path)
+            except (OSError, ValueError) as error:
+                self._status("Could not export picture: %s" % error, log=True)
+
     def remove_selected_rows(self):
         selected_rows = sorted(
             {
@@ -864,6 +1356,35 @@ class AntibodyMSATool(ToolInstance):
         self._status("Removed %d row%s." % (len(ids), "" if len(ids) == 1 else "s"))
         if ids and len(self.workspace.rows) > 1:
             self.realign()
+
+    def duplicate_selected_rows(self):
+        row_ids = []
+        for index in self.table.selectionModel().selectedIndexes():
+            row_index = self._workspace_row_index(index.row())
+            if row_index is not None:
+                row_id = self.workspace.rows[row_index].row_id
+                if row_id not in row_ids:
+                    row_ids.append(row_id)
+        duplicated = self.workspace.duplicate(row_ids)
+        if not duplicated:
+            self._status("Select one or more sequence rows to duplicate.")
+            return
+        self._refresh()
+        selected = [(row.row_id, 0) for row in duplicated]
+        self._restore_selected_cells(selected)
+        self._status(
+            "Duplicated %d sequence%s in place."
+            % (len(duplicated), "" if len(duplicated) == 1 else "s")
+        )
+
+    def _sequence_edited(self, row):
+        self._refresh_reference_combo()
+        self._update_columns()
+        self._reflow(force=True)
+        self._status(
+            "%s was edited and detached from structure mapping; its numbering was cleared."
+            % row.name
+        )
 
     def remove_rows(self, row_ids, *, realign=True):
         before = len(self.workspace.rows)
@@ -940,11 +1461,11 @@ class AntibodyMSATool(ToolInstance):
         if mode not in ("residue", "cdr"):
             raise ValueError("color mode must be residue or cdr")
         self.workspace.color_mode = mode
-        self._refresh()
+        self.table.viewport().update()
 
     def load_palette(self, path):
         self.palette = AminoPalette.from_file(path)
-        self._refresh()
+        self.table.viewport().update()
         self._status("Loaded residue palette %s." % Path(path).name)
 
     def load_palette_dialog(self):
@@ -962,14 +1483,32 @@ class AntibodyMSATool(ToolInstance):
             except (OSError, PaletteError) as error:
                 self._status("Could not load palette: %s" % error, log=True)
 
-    def realign(self):
+    def realign(self, method="numbering"):
         if len(self.workspace.rows) < 2:
             self._status("At least two sequences are required for multiple alignment.")
             return
+        self._alignment_request += 1
+        request = self._alignment_request
         generation = self.workspace.generation
         rows = list(self.workspace.rows)
+        if method in ("fit", "current"):
+            from .structural import structure_alignment
+
+            try:
+                result = structure_alignment(
+                    self.session, rows, self.reference_row(), fit=method == "fit"
+                )
+                self.workspace.apply_alignment(result, generation)
+            except Exception as error:
+                self._status("Structural alignment failed: %s" % error, log=True)
+                return
+            self._alignment_mode = method
+            self._refresh()
+            self._status("Structurally aligned %d chains." % len(rows))
+            return
+        self._alignment_mode = method
         scheme = self.workspace.scheme
-        has_numbering = any(
+        has_numbering = method == "numbering" and any(
             any(row.annotations.get(scheme, ()))
             for row in rows
         )
@@ -990,7 +1529,8 @@ class AntibodyMSATool(ToolInstance):
 
         self._run_async(
             operation,
-            lambda result, error: self._alignment_finished(generation, result, error),
+            lambda result, error: self._alignment_finished(generation, result, error)
+            if request == self._alignment_request else None,
         )
 
     def _alignment_finished(self, generation, result, error):
@@ -1014,6 +1554,7 @@ class AntibodyMSATool(ToolInstance):
     def number_rows(self):
         if not self.workspace.rows:
             return
+        self._alignment_mode = "numbering"
         named = {str(row.row_id): row.sequence for row in self.workspace.rows}
         generation = self.workspace.generation
         self._status("Applying antibody numbering…")
@@ -1039,7 +1580,7 @@ class AntibodyMSATool(ToolInstance):
                 row.numbering_error = str(error)
             self._refresh()
             self._status("Antibody numbering unavailable: %s" % error, log=True)
-            if len(self.workspace.rows) > 1:
+            if len(self.workspace.rows) > 1 and self._alignment_mode == "numbering":
                 self.realign()
             return
         annotations, metadata = result
@@ -1052,7 +1593,7 @@ class AntibodyMSATool(ToolInstance):
         self._status(
             "Numbered %d of %d sequences." % (numbered, len(self.workspace.rows))
         )
-        if len(self.workspace.rows) > 1:
+        if len(self.workspace.rows) > 1 and self._alignment_mode == "numbering":
             self.realign()
 
     def _run_async(self, operation, callback):
@@ -1075,9 +1616,7 @@ class AntibodyMSATool(ToolInstance):
             if workspace_row is None:
                 continue
             row = self.workspace.rows[workspace_row]
-            residue = row.residue_at_column(
-                index.column() - self.table_model.META_COLUMNS
-            )
+            residue = row.residue_at_column(self.table_model.sequence_column(index))
             if residue is not None and not getattr(residue, "deleted", False):
                 residues.append(residue)
         self._updating_selection = True
@@ -1111,10 +1650,7 @@ class AntibodyMSATool(ToolInstance):
                     if selected:
                         column = row.sequence_index_to_column(sequence_index)
                         if column is not None:
-                            index = self.table_model.index(
-                                row_index + int(self.show_consensus),
-                                self.table_model.META_COLUMNS + column,
-                            )
+                            index = self.table_model.residue_index(row_index, column)
                             selection.select(index, select_flag)
         finally:
             self._updating_selection = False
@@ -1132,29 +1668,11 @@ class AntibodyMSATool(ToolInstance):
             for sequence_index, residue in enumerate(row.residues):
                 if residue is None or getattr(residue, "deleted", False):
                     continue
-                if self.workspace.color_mode == "cdr":
-                    values = row.annotations.get(self.workspace.scheme, ())
-                    annotation = (
-                        values[sequence_index] if sequence_index < len(values) else None
-                    )
-                    if not annotation or annotation.region not in CDR_COLORS:
-                        continue
-                    hex_color = CDR_COLORS[annotation.region]
-                elif sequence_index < len(row.sequence):
-                    if self.hide_reference_colors:
-                        reference = self.reference_row()
-                        column = row.sequence_index_to_column(sequence_index)
-                        if (
-                            reference is not None
-                            and column is not None
-                            and column < len(reference.aligned)
-                            and reference.aligned[column] == row.sequence[sequence_index]
-                        ):
-                            continue
-                    hex_color = self.palette.color(row.sequence[sequence_index])
-                else:
-                    continue
-                groups[hex_color].append(residue)
+                column = row.sequence_index_to_column(sequence_index)
+                if column is not None:
+                    hex_color = self.residue_color(row, column)
+                    if hex_color:
+                        groups[hex_color].append(residue)
         if not groups:
             self._status("No associated structure residues can be colored.")
             return
@@ -1196,7 +1714,11 @@ class AntibodyMSATool(ToolInstance):
             "show_consensus": self.show_consensus,
             "show_numbering": self.show_numbering,
             "column_width": self.column_width,
-            "hide_reference_colors": self.hide_reference_colors,
+            "picture_scale": self.picture_scale,
+            "apply_to": self.apply_to,
+            "wrap": self.wrap_checkbox.isChecked(),
+            "cdr_band": self.cdr_action.isChecked(),
+            "meta_widths": self.meta_widths.copy(),
             "reference_row_id": self.reference_combo.currentData(),
         }
 
@@ -1213,8 +1735,14 @@ class AntibodyMSATool(ToolInstance):
         tool = cls(session, "Antibody MSA", workspace=workspace, palette=palette)
         tool.consensus_checkbox.setChecked(data.get("show_consensus", True))
         tool.hide_numbers_button.setChecked(not data.get("show_numbering", True))
-        tool.scale_spin.setValue(data.get("column_width", 34))
-        tool.hide_matches_button.setChecked(data.get("hide_reference_colors", False))
+        tool.scale_spin.setValue(data.get("column_width", 15))
+        tool.wrap_checkbox.setChecked(data.get("wrap", True))
+        tool.cdr_action.setChecked(data.get("cdr_band", True))
+        for i, size in enumerate(data.get("meta_widths", ())):
+            tool.table.setColumnWidth(i, size)
+        tool.picture_scale_spin.setValue(data.get("picture_scale", 2))
+        mode = data.get("apply_to", "reference" if data.get("hide_reference_colors") else "all")
+        tool.apply_combo.setCurrentIndex(tool.apply_combo.findData(mode))
         reference_index = tool.reference_combo.findData(data.get("reference_row_id"))
         if reference_index >= 0:
             tool.reference_combo.setCurrentIndex(reference_index)
@@ -1245,8 +1773,6 @@ class AntibodyMSATool(ToolInstance):
                 row.residues = list(matches[0].residues)
                 row.detached = False
         self._refresh()
-        if len(self.workspace.rows) > 1:
-            self.realign()
 
     def delete(self):
         for handler in (self._selection_handler, self._model_handler):

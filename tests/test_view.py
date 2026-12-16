@@ -1,0 +1,111 @@
+"""Exercise the actual Qt table without starting a ChimeraX session."""
+
+import sys
+from types import SimpleNamespace
+from unittest.mock import Mock
+
+import pytest
+
+from src.palette import CDR_COLORS
+from src.workspace import AlignmentWorkspace, ResidueAnnotation
+
+
+def test_wrapped_table(monkeypatch, tmp_path):
+    monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
+    qt = pytest.importorskip("PySide6")
+    from PySide6 import QtCore, QtGui, QtWidgets
+
+    monkeypatch.setitem(sys.modules, "Qt", qt)
+    for module in (QtCore, QtGui, QtWidgets):
+        monkeypatch.setitem(sys.modules, "Qt." + module.__name__.split(".")[-1], module)
+    class ToolInstance:
+        def __init__(self, session, name):
+            self.session = session
+
+    monkeypatch.setitem(sys.modules, "chimerax.core.tools", SimpleNamespace(ToolInstance=ToolInstance))
+    from src.tool import AntibodyMSATool
+
+    app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
+    window = QtWidgets.QWidget()
+    ui = SimpleNamespace(MainToolWindow=lambda *a, **kw: Mock(ui_area=window))
+    monkeypatch.setitem(sys.modules, "chimerax.ui", ui)
+    monkeypatch.setattr(AntibodyMSATool, "_install_handlers", lambda self: None)
+    tool = AntibodyMSATool(Mock(), "Antibody MSA")
+    ws = tool.workspace
+    row, _ = ws.add_row("first", "A" * 250)
+    other, _ = ws.add_row("second", "A" * 180 + "Y" + "A" * 69)
+    row.annotations[ws.scheme] = [None] * 180 + [ResidueAnnotation(105, region="CDR3")] * 8
+    tool._refresh()
+    window.show()
+    app.processEvents()
+    app.processEvents()
+    assert 0 < tool.layout.span < 180
+    assert [tool.table.columnWidth(i) for i in range(4)] == [120, 60, 80, 15]
+    tool.table.setColumnWidth(0, 145)
+    app.processEvents()
+    tool.apply_combo.setCurrentIndex(2)
+    consensus = tool.table_model.residue_index(-1, 180)
+    background = QtCore.Qt.ItemDataRole.BackgroundRole
+    assert consensus.data(background).color().name() == tool.palette.color("A").lower()
+    assert tool.layout.cdr
+    assert tool.table_model.index(1, 0).data() == "CDR"
+    id_column = tool.table_model.columnCount() - 1
+    second_y = tool.table_model.residue_index(1, 180).row()
+    assert tool.table_model.index(second_y, id_column).data() == "99.6"
+    tool.reference_combo.setCurrentIndex(1)
+    assert tool.table_model.index(second_y, id_column).data() == "100.0"
+    tool.reference_combo.setCurrentIndex(0)
+    tool.color_combo.setCurrentIndex(1)
+    assert consensus.data(background).color().name() == CDR_COLORS["CDR3"]
+    assert tool.table_model.residue_index(-1, 179).data(background) is None
+    tool.color_combo.setCurrentIndex(0)
+    tool.consensus_checkbox.setChecked(False)
+    assert tool.residue_color(row, 180) is None
+    assert tool.residue_color(other, 180)
+    index = tool.table_model.residue_index(1, 180)
+    assert index.data() == "Y"
+    tool.table.selectionModel().select(index, QtCore.QItemSelectionModel.SelectionFlag.Select)
+    tool.paint_selected("#123456")
+    assert other.highlights == {180: "#123456"}
+    snapshot = tool.take_snapshot(tool.session, None)
+    restored = AlignmentWorkspace.restore(snapshot["workspace"])
+    assert restored.rows[1].highlights == other.highlights
+    tool.scale_spin.setValue(20)
+    assert tool.table.columnWidth(0) == 145
+    assert tool.table.columnWidth(3) == 20
+    assert tool.selected_sequence_text() == "Y"
+    tool.export_picture(tmp_path / "wrapped.png")
+    tool.wrap_checkbox.setChecked(False)
+    assert tool.selected_sequence_text() == "Y"
+    assert tool.table_model.index(2, 183).data() == "Y"
+    tool.paint_selected(None)
+    assert not other.highlights
+    tool.wrap_checkbox.setChecked(True)
+    app.processEvents()
+    app.processEvents()
+    split = tool.layout.span
+    other.aligned = "A" * (split - 1) + "-Y" + "A" * 5 + "Y"
+    other.sequence = other.aligned.replace("-", "")
+    tool._refresh()
+    assert tool.layout.span == split
+    tool.find_edit.setText("ay")
+    tool.find_motif()
+    assert tool.selected_sequence_text() == "AY"
+    assert len({index.row() for index in tool.table.selectedIndexes()}) == 2
+    tool.find_motif(-1)
+    assert tool.find_count.text() == "2/2"
+    tool.cdr_action.setChecked(False)
+    assert not tool.layout.cdr
+    assert tool.selected_sequence_text() == "AY"
+    window.close()
+
+
+def test_paint_follows_residues_across_gaps_and_edits():
+    ws = AlignmentWorkspace()
+    row, _ = ws.add_row("row", "ABC")
+    row.highlights = {1: "#123456", 2: "#abcdef"}
+    ws.apply_alignment({"1": "A-BC"})
+    row.replace_symbol(1, "X")
+    assert row.highlights == {2: "#123456", 3: "#abcdef"}
+    row.replace_symbol(2, "-")
+    assert row.highlights == {2: "#abcdef"}
