@@ -26,7 +26,10 @@ def test_wrapped_table(monkeypatch, tmp_path):
     from src.tool import AntibodyMSATool
 
     app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
+    host = QtWidgets.QMainWindow()
+    host_file = host.menuBar().addMenu("File")
     window = QtWidgets.QWidget()
+    host.setCentralWidget(window)
     ui = SimpleNamespace(MainToolWindow=lambda *a, **kw: Mock(ui_area=window))
     monkeypatch.setitem(sys.modules, "chimerax.ui", ui)
     monkeypatch.setattr(AntibodyMSATool, "_install_handlers", lambda self: None)
@@ -36,9 +39,28 @@ def test_wrapped_table(monkeypatch, tmp_path):
     other, _ = ws.add_row("second", "A" * 180 + "Y" + "A" * 69)
     row.annotations[ws.scheme] = [None] * 180 + [ResidueAnnotation(105, region="CDR3")] * 8
     tool._refresh()
-    window.show()
+    host.show()
     app.processEvents()
     app.processEvents()
+    from PySide6.QtTest import QTest
+    bar = window.findChild(QtWidgets.QMenuBar)
+    assert bar.isVisible() and not bar.isNativeMenuBar()
+    assert host.menuBar().actions() == [host_file.menuAction()]
+    actions = bar.actions()
+    assert [a.text() for a in actions] == ["File", "Edit", "Select", "View", "Align", "Color"]
+    QTest.mouseClick(bar, QtCore.Qt.MouseButton.LeftButton, pos=bar.actionGeometry(actions[0]).center())
+    assert actions[0].menu().isVisible()
+    # The open popup holds the mouse grab, even when the pointer is over the bar.
+    popup = actions[0].menu()
+    target = bar.mapToGlobal(bar.actionGeometry(actions[1]).center())
+    app.sendEvent(popup, QtGui.QMouseEvent(
+        QtCore.QEvent.Type.MouseMove, QtCore.QPointF(popup.mapFromGlobal(target)),
+        QtCore.QPointF(target), QtCore.Qt.MouseButton.NoButton,
+        QtCore.Qt.MouseButton.NoButton, QtCore.Qt.KeyboardModifier.NoModifier,
+    ))
+    app.processEvents()
+    assert actions[1].menu().isVisible() and not actions[0].menu().isVisible()
+    actions[1].menu().close()
     assert 0 < tool.layout.span < 180
     assert [tool.table.columnWidth(i) for i in range(4)] == [120, 40, 80, 15]
     tool.table.setColumnWidth(0, 145)
@@ -49,7 +71,6 @@ def test_wrapped_table(monkeypatch, tmp_path):
     assert consensus.data(background).color().name() == tool.palette.color("A").lower()
     assert tool.layout.cdr
     assert tool.table_model.index(1, 0).data() == "CDR"
-    from PySide6.QtTest import QTest
     ruler = tool.table_model.index(tool.layout.stride, 4)
     tool.table.scrollTo(ruler)
     QTest.mouseClick(tool.table.viewport(), QtCore.Qt.MouseButton.LeftButton,
@@ -143,7 +164,7 @@ def test_wrapped_table(monkeypatch, tmp_path):
     assert other.sequence.startswith("WC" + original[1])
     QTest.keyClick(tool.table, QtCore.Qt.Key.Key_Escape)
     assert not tool.edit_mode.isChecked()
-    window.close()
+    host.close()
 
 
 def test_paint_follows_residues_across_gaps_and_edits():

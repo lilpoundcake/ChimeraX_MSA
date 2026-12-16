@@ -537,7 +537,9 @@ class AntibodyMSATool(ToolInstance):
             QSizePolicy,
             QSpinBox,
             QTableView,
+            QToolButton,
             QVBoxLayout,
+            QWidget,
         )
 
         # MainToolWindow.ui_area is already the content widget.  Attach the
@@ -602,7 +604,10 @@ class AntibodyMSATool(ToolInstance):
         )
         self.empty_banner.setStyleSheet("font-weight: bold; padding: 4px;")
 
-        bar = QMenuBar(self.tool_window.ui_area)
+        # macOS registers a native menu with its top-level window during construction.
+        # Disable that integration on an isolated parent before attaching to ChimeraX.
+        staging_parent = QWidget()
+        bar = QMenuBar(staging_parent)
         bar.setNativeMenuBar(False)
         outer.addWidget(bar)
         file_menu, edit, select, view, align, colors = [
@@ -754,7 +759,6 @@ class AntibodyMSATool(ToolInstance):
         button("Custom…", self.choose_highlight)
         button("Clear selected", lambda: self.paint_selected(None))
         active_controls.addStretch(1)
-        from Qt.QtWidgets import QToolButton
         self.edit_style = QComboBox()
         self.edit_style.addItems(["Overwrite", "Insert"])
         self.edit_style.hide()
