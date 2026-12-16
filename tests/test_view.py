@@ -186,6 +186,27 @@ def test_wrapped_table(qt_host, tmp_path):
     assert set(tool.table.selectedIndexes()) == {
         tool.table_model.residue_index(i, tool.layout.span + 1) for i in range(2)
     }
+    viewport = tool.table.viewport()
+    def ruler_point(x):
+        return tool.table.visualRect(tool.table_model.index(ruler.row(), x + 3)).center()
+
+    QTest.mousePress(viewport, QtCore.Qt.MouseButton.LeftButton, pos=ruler_point(4))
+    QTest.mouseMove(viewport, ruler_point(8))
+    assert len(tool.table.selectedIndexes()) == 10
+    QTest.mouseMove(viewport, ruler_point(2))
+    QTest.mouseRelease(viewport, QtCore.Qt.MouseButton.LeftButton, pos=ruler_point(2))
+    assert set(tool.table.selectedIndexes()) == {
+        tool.table_model.residue_index(i, tool.layout.span + x)
+        for i in range(2) for x in range(2, 5)
+    }
+    ctrl = QtCore.Qt.KeyboardModifier.ControlModifier
+    QTest.mousePress(viewport, QtCore.Qt.MouseButton.LeftButton, ctrl, ruler_point(4))
+    QTest.mouseMove(viewport, ruler_point(6))
+    QTest.mouseRelease(viewport, QtCore.Qt.MouseButton.LeftButton, ctrl, ruler_point(6))
+    assert set(tool.table.selectedIndexes()) == {
+        tool.table_model.residue_index(i, tool.layout.span + x)
+        for i in range(2) for x in (2, 3, 5, 6)
+    }
     tool.table.clearSelection()
     id_column = tool.table_model.columnCount() - 1
     second_y = tool.table_model.residue_index(1, 180).row()

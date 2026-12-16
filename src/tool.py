@@ -920,16 +920,46 @@ class AlignmentView:
         tool = self
 
         class Table(QTableView):
+            ruler_drag = None
+
             def mousePressEvent(self, event):
+                self.ruler_drag = None
                 index = self.indexAt(event.position().toPoint())
                 if (event.button() == Qt.MouseButton.LeftButton and index.isValid()
                         and tool.layout.row(index.row()) == -2
                         and index.column() >= tool.table_model.META_COLUMNS
                         and not tool.table_model.is_id(index.column())):
-                    tool._select_ruler_position(index, event.modifiers())
+                    tool._start_ruler_selection(index, event.modifiers())
                     event.accept()
                     return
                 super().mousePressEvent(event)
+
+            def mouseMoveEvent(self, event):
+                if self.ruler_drag is not None and event.buttons() & Qt.MouseButton.LeftButton:
+                    self.drag_ruler(event.position().toPoint())
+                    event.accept()
+                    return
+                super().mouseMoveEvent(event)
+
+            def mouseReleaseEvent(self, event):
+                if self.ruler_drag is not None and event.button() == Qt.MouseButton.LeftButton:
+                    self.drag_ruler(event.position().toPoint())
+                    self.ruler_drag = None
+                    event.accept()
+                    return
+                super().mouseReleaseEvent(event)
+
+            def drag_ruler(self, point):
+                start, previous, base = self.ruler_drag
+                y = self.rowAt(max(0, min(point.y(), self.viewport().height() - 1)))
+                if y < 0:
+                    y = tool.layout.height - 1
+                section = self.columnAt(max(0, point.x()))
+                x = section - tool.table_model.META_COLUMNS if section >= 0 else tool.layout.span - 1
+                x = max(0, min(x, tool.layout.span - 1))
+                end = min(tool.layout.column(y, x), tool.layout.width - 1)
+                if end != previous:
+                    tool._select_ruler_range(start, end, base)
 
             def keyPressEvent(self, event):
                 if tool.edit_mode.isChecked() and tool._edit_key(event):
@@ -1004,8 +1034,8 @@ class AlignmentView:
         if log:
             self.session.logger.info(message)
 
-    def _select_ruler_position(self, index, modifiers):
-        from Qt.QtCore import QItemSelection, QItemSelectionModel, Qt
+    def _start_ruler_selection(self, index, modifiers):
+        from Qt.QtCore import QItemSelectionModel, Qt
 
         model = self.table_model
         column = model.sequence_column(index)
@@ -1021,6 +1051,15 @@ class AlignmentView:
             start = model.sequence_column(anchor)
         else:
             selection.setCurrentIndex(index, flags.NoUpdate)
+        base = selection.selection() if modifiers & Qt.KeyboardModifier.ControlModifier else None
+        self._select_ruler_range(start, column, base)
+
+    def _select_ruler_range(self, start, column, base):
+        from Qt.QtCore import QItemSelection, QItemSelectionModel
+
+        self.table.ruler_drag = (start, column, base)
+        model = self.table_model
+        flags = QItemSelectionModel.SelectionFlag
         first, last = sorted((start, column))
         cells = QItemSelection()
         while first <= last:
@@ -1028,8 +1067,10 @@ class AlignmentView:
             cells.select(model.residue_index(0, first),
                          model.residue_index(self.layout.rows - 1, end))
             first = end + 1
-        toggle = modifiers & Qt.KeyboardModifier.ControlModifier
-        selection.select(cells, flags.Toggle if toggle else flags.ClearAndSelect)
+        if base is not None:
+            # Toggle against the selection before the press, not the previous drag frame.
+            cells.merge(base, flags.Toggle)
+        self.table.selectionModel().select(cells, flags.ClearAndSelect)
 
     def _selected_cells(self):
         """Return selection in stable row-ID/column coordinates."""
@@ -1167,6 +1208,7 @@ class AlignmentView:
         if not force and layout == self.layout:
             return
         selected = self._selected_cells() if preserve_selection else []
+        self.table.ruler_drag = None
         self.table.clearSpans()
         self.table.setColumnWidth(self.table_model.columnCount() - 1, self.column_width)
         self.table_model.reset(layout)
