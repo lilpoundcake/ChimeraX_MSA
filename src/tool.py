@@ -474,6 +474,7 @@ class AntibodyMSATool(ToolInstance):
         self.display_name = "Antibody MSA"
         self._ui_ready = False
         self._selection_handler = None
+        self._pending_selection = None
         self._model_handler = None
         self._numbering_engine = None
         self._numbering_lock = threading.Lock()
@@ -573,10 +574,7 @@ class AntibodyMSATool(ToolInstance):
 
     def _tab_changed(self, index):
         if index >= 0:
-            view = self.active_view
-            view.reflow_timer.start(0)
-            if self._ui_ready and view.table.selectedIndexes():
-                view._table_selection_changed()
+            self.active_view.reflow_timer.start(0)
 
     def _install_handlers(self):
         from chimerax.core.selection import SELECTION_CHANGED
@@ -588,10 +586,18 @@ class AntibodyMSATool(ToolInstance):
         self._model_handler = self.session.triggers.add_handler(REMOVE_MODELS, self._models_removed)
 
     def _structure_selection_changed(self, *args):
+        # ChimeraX can deliver the echo of a table selection after switching tabs.
+        if self._pending_selection is not None:
+            from chimerax.atomic import selected_residues
+
+            expected, self._pending_selection = self._pending_selection, None
+            if expected == frozenset(selected_residues(self.session)):
+                return
         if self.active_view:
             self.active_view._structure_selection_changed(*args)
 
     def _models_removed(self, trigger, models):
+        self._pending_selection = None
         for view in self._views.values():
             view._models_removed(trigger, models)
 
@@ -2176,6 +2182,7 @@ class AlignmentView:
             self.session.selection.clear()
             for residue in residues:
                 residue.atoms.selected = True
+            self.owner._pending_selection = frozenset(residues)
         finally:
             self._updating_selection = False
 

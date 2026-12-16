@@ -85,6 +85,39 @@ def test_alignment_tabs(qt_host, monkeypatch):
     assert legacy.tabs.count() == 1 and legacy.active_view.workspace.rows[0].sequence == "ACDE"
 
 
+def test_tab_switch_preserves_independent_selections(qt_host, monkeypatch):
+    from src.tool import AntibodyMSATool
+
+    app, host, _, _ = qt_host
+    session = Mock()
+    owner = AntibodyMSATool(session, "Antibody MSA")
+    host.show()
+    first = owner.active_view
+    first.workspace.add_row("first", "A-C", aligned="A-C")
+    first._refresh()
+    first.table.setCurrentIndex(first.table_model.residue_index(0, 1))
+    second = owner.new_tab()
+    residue = Mock(deleted=False)
+    second.workspace.add_row("second", "DEF", residues=[residue, None, None])
+    second._refresh()
+    second.table.setCurrentIndex(second.table_model.residue_index(0, 0))
+    session.selection.clear.reset_mock()
+    atomic = SimpleNamespace(selected_residues=lambda session: [residue])
+    monkeypatch.setitem(sys.modules, "chimerax.atomic", atomic)
+    owner.tabs.setCurrentIndex(0)
+    owner._structure_selection_changed()
+    app.processEvents()
+    assert first.selected_sequence_text() == "-"
+    owner.tabs.setCurrentIndex(1)
+    app.processEvents()
+    assert second.selected_sequence_text() == "D"
+    session.selection.clear.assert_not_called()
+    residue.atoms.selecteds.any.return_value = False
+    owner._structure_selection_changed()
+    assert not second.selected_sequence_text()
+    assert first.selected_sequence_text() == "-"
+
+
 def test_copy_sequences_context_menu(qt_host):
     from src.tool import AntibodyMSATool
     from src.workspace import RowSource
