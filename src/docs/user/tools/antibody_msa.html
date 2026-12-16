@@ -29,10 +29,17 @@ to reorder them, or use the up/down buttons repeatedly; moved rows remain select
 after each operation. Dragging across residue letters selects letters instead of
 reordering rows. Press <b>Cmd+C</b> on macOS or <b>Ctrl+C</b> elsewhere to copy the
 selected aligned letters as plain text, one line per sequence.</p>
-<p>Press Enter or type while a residue cell is selected to edit it in place. Enter
-an amino-acid letter (or <b>*</b>) to replace the residue, or Space to create a gap.
-Editing detaches a structure-linked row because its residue mapping is no longer
-valid. Select one or more rows and click <b>Duplicate</b> to insert independent copies
+<p>Choose <b>Edit → Sort by identity</b> or click <b>ID %</b> to place the reference
+first and order the remaining rows by decreasing identity. Right-click a column header
+to sort in either direction by sequence name, chain type, source, identity or ungapped
+sequence length. Identity sorting always keeps the reference first. Right-click a sequence
+or residue to change the reference, copy, paint or select linked residues.</p>
+<p>Enable <b>Edit sequences</b> and click a residue. Type or paste letters in
+<b>Overwrite</b> or <b>Insert</b> mode. Space inserts a gap, Delete removes the
+current character, Backspace removes the preceding character, and Esc exits.
+Use <b>Edit</b> to undo or redo edits. Gap-only edits preserve the structure link.
+Changing the ungapped sequence detaches that row and clears its numbering.
+Select one or more rows and click <b>Duplicate</b> to insert independent copies
 immediately after their originals.</p>
 <h2>Interaction</h2>
 <p>Use <b>File</b> for import and export, <b>Edit</b> for row operations,
@@ -47,7 +54,7 @@ annotated residues agree on the region.</p>
 outlined in the grid. Choose residue-type or CDR coloring and use <b>Apply to Structures</b>
 to color atoms, cartoons, and molecular surfaces. The operation can be undone normally.</p>
 <p>Disable <b>Wrap alignment</b> to scroll horizontally. Drag the Sequence, Type
-and Source header boundaries to resize the columns (initially 120, 60 and 80 px).
+and Source header boundaries to resize the columns (initially 120, 40 and 80 px).
 Use <b>Consensus</b> to show or hide the majority-residue row. The
 <b>Cell width</b> control changes the horizontal scale of residue columns and scales
 the residue font with it (default width 15 px). <b>Apply to</b> can restrict coloring

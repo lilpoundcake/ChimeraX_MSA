@@ -40,7 +40,7 @@ def test_wrapped_table(monkeypatch, tmp_path):
     app.processEvents()
     app.processEvents()
     assert 0 < tool.layout.span < 180
-    assert [tool.table.columnWidth(i) for i in range(4)] == [120, 60, 80, 15]
+    assert [tool.table.columnWidth(i) for i in range(4)] == [120, 40, 80, 15]
     tool.table.setColumnWidth(0, 145)
     app.processEvents()
     tool.apply_combo.setCurrentIndex(2)
@@ -49,6 +49,15 @@ def test_wrapped_table(monkeypatch, tmp_path):
     assert consensus.data(background).color().name() == tool.palette.color("A").lower()
     assert tool.layout.cdr
     assert tool.table_model.index(1, 0).data() == "CDR"
+    from PySide6.QtTest import QTest
+    ruler = tool.table_model.index(tool.layout.stride, 4)
+    tool.table.scrollTo(ruler)
+    QTest.mouseClick(tool.table.viewport(), QtCore.Qt.MouseButton.LeftButton,
+                     pos=tool.table.visualRect(ruler).center())
+    assert set(tool.table.selectedIndexes()) == {
+        tool.table_model.residue_index(i, tool.layout.span + 1) for i in range(2)
+    }
+    tool.table.clearSelection()
     id_column = tool.table_model.columnCount() - 1
     second_y = tool.table_model.residue_index(1, 180).row()
     assert tool.table_model.index(second_y, id_column).data() == "99.6"
@@ -97,6 +106,43 @@ def test_wrapped_table(monkeypatch, tmp_path):
     tool.cdr_action.setChecked(False)
     assert not tool.layout.cdr
     assert tool.selected_sequence_text() == "AY"
+    tool.reference_combo.setCurrentIndex(1)
+    tool.sort_by_identity()
+    assert ws.rows[0] is other
+    assert tool.selected_sequence_text() == "AY"
+    header = tool.table.horizontalHeader()
+    header.customContextMenuRequested.emit(QtCore.QPoint(10, 5))
+    menu = app.activePopupWidget()
+    directions = [a for a in menu.actions() if not a.isSeparator() and not a.menu()]
+    assert len(directions) == 2
+    directions[0].trigger()
+    assert ws.rows[0] is row
+    assert tool.reference_row() is other
+    directions[1].trigger()
+    menu.close()
+    assert ws.rows[0] is other
+    assert tool.selected_sequence_text() == "AY"
+    cell = tool.table_model.residue_index(0, 0)
+    tool.table.setCurrentIndex(cell)
+    assert not tool.table_model.setData(cell, "W")
+    tool.edit_mode.setChecked(True)
+    original = other.sequence
+    QTest.keyClick(tool.table, QtCore.Qt.Key.Key_Space)
+    assert other.aligned.startswith("-A")
+    assert other.sequence == original and not other.detached
+    QTest.keyClicks(tool.table, "w")
+    assert other.sequence == "W" + original[1:]
+    tool.undo_sequence()
+    assert other.sequence == original and not other.detached
+    tool.redo_sequence()
+    assert other.sequence.startswith("W")
+    tool.edit_style.setCurrentIndex(1)
+    QTest.keyClicks(tool.table, "cf")
+    assert other.sequence.startswith("WCF")
+    QTest.keyClick(tool.table, QtCore.Qt.Key.Key_Backspace)
+    assert other.sequence.startswith("WC" + original[1])
+    QTest.keyClick(tool.table, QtCore.Qt.Key.Key_Escape)
+    assert not tool.edit_mode.isChecked()
     window.close()
 
 

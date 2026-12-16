@@ -2,6 +2,7 @@
 
 import threading
 from collections import Counter, defaultdict
+from copy import copy
 from pathlib import Path
 
 from chimerax.core.tools import ToolInstance
@@ -14,6 +15,15 @@ CONSENSUS_BAND = "#E6E7E9"
 RULER_BAND = "#F2F2F3"
 BAND_TEXT = "#505258"
 ID_WIDTH = 56
+SORT_FIELDS = ("Sequence name", "Chain type", "Source", "Identity", "Sequence length")
+
+
+def _source_label(row):
+    if row.detached:
+        return "Detached"
+    if row.numbering_error:
+        return "Unnumbered"
+    return row.source.value.title()
 
 
 def _qt_value(container, legacy_name, scoped_name):
@@ -119,6 +129,9 @@ class AntibodyAlignmentModel:
                         return "CDR"
                     return None
                 if logical == -2:
+                    if (role == tooltip_role and column >= self.META_COLUMNS
+                            and sequence_column < tool.layout.width):
+                        return "Select position %d across all sequences" % (sequence_column + 1)
                     if role == background_role:
                         return QBrush(QColor(RULER_BAND))
                     if role == _qt_value(Qt, "ForegroundRole", "ItemDataRole.ForegroundRole"):
@@ -169,11 +182,7 @@ class AntibodyAlignmentModel:
                     if column == 1:
                         return row.chain_type or "—"
                     if column == 2:
-                        if row.detached:
-                            return "Detached"
-                        if row.numbering_error:
-                            return "Unnumbered"
-                        return row.source.value.title()
+                        return _source_label(row)
                     return (
                         row.aligned[sequence_column]
                         if sequence_column < len(row.aligned)
@@ -209,7 +218,7 @@ class AntibodyAlignmentModel:
                 return None
 
             def setData(self, index, value, role=edit_role):
-                if role != edit_role or not index.isValid():
+                if role != edit_role or not index.isValid() or not tool.edit_mode.isChecked():
                     return False
                 row_index = tool._workspace_row_index(index.row())
                 sequence_column = self.sequence_column(index)
@@ -223,27 +232,7 @@ class AntibodyAlignmentModel:
                 if len(symbol) != 1 or (symbol != "-" and symbol != "*" and not symbol.isalpha()):
                     tool._status("Enter one amino-acid letter, * or Space for a gap.")
                     return False
-                aligned = row.aligned[:sequence_column] + symbol + row.aligned[sequence_column + 1 :]
-                sequence = aligned.replace("-", "")
-                if not sequence:
-                    tool._status("A sequence cannot consist entirely of gaps.")
-                    return False
-                if aligned == row.aligned:
-                    return True
-                row.replace_symbol(sequence_column, symbol)
-                row.chain = None
-                row.residues = []
-                row.detached = True
-                row.source = RowSource.FASTA
-                row.model_id = None
-                row.chain_id = None
-                row.chain_type = None
-                row.annotations = {}
-                row.numbering_error = "Edited; numbering needs refresh"
-                tool.workspace.generation += 1
-                self.dataChanged.emit(index, index)
-                tool._sequence_edited(row)
-                return True
+                return tool.edit_sequence(row_index, sequence_column, symbol)
 
             def headerData(self, section, orientation, role=display_role):
                 if role != display_role:
@@ -274,7 +263,7 @@ class AntibodyAlignmentModel:
                     # Sequence/Type/Source cells.
                     if index.column() < self.META_COLUMNS:
                         flags |= item_is_drag_enabled
-                    else:
+                    elif tool.edit_mode.isChecked():
                         flags |= item_is_editable
                     flags |= item_is_drop_enabled
                 return flags
@@ -487,12 +476,15 @@ class AntibodyMSATool(ToolInstance):
         self.show_consensus = True
         self.show_numbering = True
         self.column_width = 15
-        self.meta_widths = [120, 60, 80]
+        self.meta_widths = [120, 40, 80]
         self.layout = Layout(0, 0, 1, True, True)
         self.consensus = ""
         self.identities = []
         self.cdr_regions = []
         self._find_index = -1
+        self._undo_edits = []
+        self._redo_edits = []
+        self._edit_generation = None
         self.apply_to = "all"
         self._alignment_request = 0
         self._alignment_mode = "numbering"
@@ -542,6 +534,7 @@ class AntibodyMSATool(ToolInstance):
             QMenuBar,
             QLabel,
             QPushButton,
+            QSizePolicy,
             QSpinBox,
             QTableView,
             QVBoxLayout,
@@ -552,13 +545,46 @@ class AntibodyMSATool(ToolInstance):
         # wrapper widget can end up with a zero-sized geometry in some dock
         # configurations.
         outer = QVBoxLayout()
-        outer.setContentsMargins(6, 6, 6, 6)
-        outer.setSpacing(5)
+        outer.setContentsMargins(4, 0, 4, 4)
+        outer.setSpacing(0)
         self.tool_window.ui_area.setLayout(outer)
         self.tool_window.ui_area.setMinimumSize(640, 260)
-        source_controls = QHBoxLayout()
-        display_controls = QHBoxLayout()
-        reference_controls = QHBoxLayout()
+
+        class ControlRow(QHBoxLayout):
+            """Share the transparent margins around native macOS controls."""
+
+            shared_height = None
+
+            def sizeHint(self):
+                size = super().sizeHint()
+                if self.shared_height is not None:
+                    size.setHeight(self.shared_height)
+                    return size
+                height = max((self.itemAt(i).sizeHint().height() for i in range(self.count())),
+                             default=0)
+                size.setHeight(min(size.height(), height + 2))
+                return size
+
+            def minimumSize(self):
+                size = super().minimumSize()
+                size.setHeight(min(size.height(), self.sizeHint().height()))
+                return size
+
+            def setGeometry(self, rect):
+                extra = max(0, super().sizeHint().height() - rect.height())
+                bounds = rect.adjusted(0, -(extra // 2), 0, extra - extra // 2)
+                super().setGeometry(bounds)
+                if self.shared_height is not None:
+                    # The leading labels provide a common baseline despite asymmetric native margins.
+                    offset = rect.center().y() - self.itemAt(0).geometry().center().y()
+                    if offset:
+                        super().setGeometry(bounds.translated(0, offset))
+
+        display_controls = ControlRow()
+        reference_controls = ControlRow()
+        display_controls.setSpacing(6)
+        reference_controls.setSpacing(6)
+        group_gap = 8
         self._control_count = 0
 
         def button(label, callback, tip=None):
@@ -575,14 +601,16 @@ class AntibodyMSATool(ToolInstance):
             "Antibody MSA — add selected/open structure chains or import FASTA"
         )
         self.empty_banner.setStyleSheet("font-weight: bold; padding: 4px;")
-        outer.addWidget(self.empty_banner)
 
         bar = QMenuBar(self.tool_window.ui_area)
         bar.setNativeMenuBar(False)
-        source_controls.addWidget(bar)
+        outer.addWidget(bar)
         file_menu, edit, select, view, align, colors = [
             bar.addMenu(name) for name in ("File", "Edit", "Select", "View", "Align", "Color")
         ]
+        menu_height = max(bar.actionGeometry(item).bottom() + 1 for item in bar.actions())
+        if menu_height:
+            bar.setMaximumHeight(menu_height + 2)
 
         def action(menu, label, callback):
             item = menu.addAction(label)
@@ -596,12 +624,21 @@ class AntibodyMSATool(ToolInstance):
         file_menu.addSeparator()
         action(file_menu, "Export Alignment…", self.export_alignment_dialog)
         action(file_menu, "Export Picture…", self.export_picture_dialog)
+        self.edit_mode = edit.addAction("Edit sequences")
+        self.edit_mode.setCheckable(True)
+        self.edit_mode.toggled.connect(self._toggle_edit)
+        self.undo_edit = action(edit, "Undo sequence edit", self.undo_sequence)
+        self.redo_edit = action(edit, "Redo sequence edit", self.redo_sequence)
+        self.undo_edit.setEnabled(False)
+        self.redo_edit.setEnabled(False)
+        edit.addSeparator()
         action(edit, "Copy", self.copy_selected_sequences)
         action(edit, "Duplicate", self.duplicate_selected_rows)
         action(edit, "Remove", self.remove_selected_rows)
         edit.addSeparator()
         action(edit, "Move up", lambda: self.move_selected_rows(-1))
         action(edit, "Move down", lambda: self.move_selected_rows(1))
+        self.sort_action = action(edit, "Sort by identity", self.sort_by_identity)
         action(select, "Find…", self.focus_find)
         action(select, "Next match", self.find_motif)
         action(select, "Previous match", lambda: self.find_motif(-1))
@@ -623,7 +660,11 @@ class AntibodyMSATool(ToolInstance):
             ("From current superposition", "current"),
         ):
             action(align, label, lambda method=method: self.realign(method))
+        search_controls = ControlRow()
+        search_controls.setContentsMargins(0, 0, 0, 0)
+        search_controls.setSpacing(4)
         self.find_edit = QLineEdit()
+        self.find_edit.setMaximumWidth(360)
         self.find_edit.setPlaceholderText("Find motif…")
         self.find_edit.setClearButtonEnabled(True)
         self.find_edit.textChanged.connect(self._reset_find)
@@ -631,13 +672,13 @@ class AntibodyMSATool(ToolInstance):
         self.find_shortcut = QShortcut(QKeySequence.Find, self.tool_window.ui_area)
         self.find_shortcut.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
         self.find_shortcut.activated.connect(self.focus_find)
-        source_controls.addWidget(self.find_edit, 1)
+        search_controls.addWidget(self.find_edit, 1)
         self.find_count = QLabel()
-        source_controls.addWidget(self.find_count)
-        active_controls = source_controls
+        self.find_count.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Preferred)
+        search_controls.addWidget(self.find_count)
+        active_controls = search_controls
         button("‹", lambda: self.find_motif(-1), "Previous match").setFixedWidth(30)
         button("›", lambda: self.find_motif(), "Next match").setFixedWidth(30)
-        outer.addLayout(source_controls)
 
         display_controls.addWidget(QLabel("Scheme:"))
         self.scheme_combo = QComboBox()
@@ -647,6 +688,7 @@ class AntibodyMSATool(ToolInstance):
             lambda text: self.set_scheme(text.lower())
         )
         display_controls.addWidget(self.scheme_combo)
+        display_controls.addSpacing(group_gap)
         display_controls.addWidget(QLabel("Colors:"))
         self.color_combo = QComboBox()
         self.color_combo.addItems(["Residue Type", "CDR"])
@@ -655,6 +697,7 @@ class AntibodyMSATool(ToolInstance):
             lambda index: self.set_color_mode("cdr" if index else "residue")
         )
         display_controls.addWidget(self.color_combo)
+        display_controls.addSpacing(group_gap)
         display_controls.addWidget(QLabel("Apply to:"))
         self.apply_combo = QComboBox()
         for label, mode in (
@@ -665,21 +708,24 @@ class AntibodyMSATool(ToolInstance):
         self.apply_combo.currentIndexChanged.connect(self._apply_changed)
         display_controls.addWidget(self.apply_combo)
         display_controls.addStretch(1)
-        outer.addLayout(display_controls)
+        display_controls.addLayout(search_controls, 1)
 
-        self.consensus_checkbox = QCheckBox("Consensus")
-        self.consensus_checkbox.setChecked(self.show_consensus)
-        self.consensus_checkbox.toggled.connect(self.set_consensus_visible)
-        reference_controls.addWidget(self.consensus_checkbox)
         reference_controls.addWidget(QLabel("Reference:"))
         self.reference_combo = QComboBox()
         self.reference_combo.setMaximumWidth(195)
         self.reference_combo.currentIndexChanged.connect(self._reference_changed)
         reference_controls.addWidget(self.reference_combo)
+        reference_controls.addSpacing(group_gap)
+        self.consensus_checkbox = QCheckBox("Consensus")
+        self.consensus_checkbox.setChecked(self.show_consensus)
+        self.consensus_checkbox.toggled.connect(self.set_consensus_visible)
+        reference_controls.addWidget(self.consensus_checkbox)
+        reference_controls.addSpacing(group_gap)
         self.wrap_checkbox = QCheckBox("Wrap alignment")
         self.wrap_checkbox.setChecked(True)
         self.wrap_checkbox.toggled.connect(lambda _: self._reflow())
         reference_controls.addWidget(self.wrap_checkbox)
+        reference_controls.addSpacing(group_gap)
         reference_controls.addWidget(QLabel("Cell width:"))
         self.scale_spin = QSpinBox()
         self.scale_spin.setRange(6, 80)
@@ -687,6 +733,7 @@ class AntibodyMSATool(ToolInstance):
         self.scale_spin.setValue(self.column_width)
         self.scale_spin.valueChanged.connect(self.set_column_width)
         reference_controls.addWidget(self.scale_spin)
+        reference_controls.addSpacing(group_gap)
         reference_controls.addWidget(QLabel("Picture scale:"))
         self.picture_scale_spin = QSpinBox()
         self.picture_scale_spin.setRange(1, 4)
@@ -695,9 +742,9 @@ class AntibodyMSATool(ToolInstance):
         self.picture_scale_spin.valueChanged.connect(self.set_picture_scale)
         reference_controls.addWidget(self.picture_scale_spin)
         reference_controls.addStretch(1)
-        outer.addLayout(reference_controls)
 
-        active_controls = QHBoxLayout()
+        active_controls = ControlRow()
+        active_controls.setSpacing(4)
         active_controls.addWidget(QLabel("Paint selected:"))
         for color in ("#ff5858", "#ff9f43", "#ffeb55", "#86eb68", "#4ddac8",
                       "#50baff", "#9773ff", "#ff78c5"):
@@ -707,7 +754,24 @@ class AntibodyMSATool(ToolInstance):
         button("Custom…", self.choose_highlight)
         button("Clear selected", lambda: self.paint_selected(None))
         active_controls.addStretch(1)
-        outer.addLayout(active_controls)
+        from Qt.QtWidgets import QToolButton
+        self.edit_style = QComboBox()
+        self.edit_style.addItems(["Overwrite", "Insert"])
+        self.edit_style.hide()
+        active_controls.addWidget(self.edit_style)
+        edit_button = QToolButton()
+        edit_button.setDefaultAction(self.edit_mode)
+        active_controls.addWidget(edit_button)
+        # Respect native control heights; only remove layout padding.
+        rows = (display_controls, reference_controls, active_controls)
+        for row in rows:
+            row.setContentsMargins(0, 0, 0, 0)
+            outer.addLayout(row)
+        height = max(row.sizeHint().height() for row in rows)
+        for row in rows:
+            row.shared_height = height
+            row.invalidate()
+        outer.addWidget(self.empty_banner)
 
         self.reflow_timer = QTimer(self.tool_window.ui_area)
         self.reflow_timer.setSingleShot(True)
@@ -715,6 +779,23 @@ class AntibodyMSATool(ToolInstance):
         tool = self
 
         class Table(QTableView):
+            def mousePressEvent(self, event):
+                index = self.indexAt(event.position().toPoint())
+                if (event.button() == Qt.MouseButton.LeftButton and index.isValid()
+                        and tool.layout.row(index.row()) == -2
+                        and index.column() >= tool.table_model.META_COLUMNS
+                        and not tool.table_model.is_id(index.column())):
+                    tool._select_ruler_position(index, event.modifiers())
+                    event.accept()
+                    return
+                super().mousePressEvent(event)
+
+            def keyPressEvent(self, event):
+                if tool.edit_mode.isChecked() and tool._edit_key(event):
+                    event.accept()
+                    return
+                super().keyPressEvent(event)
+
             def resizeEvent(self, event):
                 super().resizeEvent(event)
                 tool.reflow_timer.start(0)
@@ -731,16 +812,9 @@ class AntibodyMSATool(ToolInstance):
         )
         self.table.setSelectionBehavior(selection_behavior)
         self.table.setSelectionMode(extended_selection)
-        edit_key = _qt_value(
-            QAbstractItemView, "EditKeyPressed", "EditTrigger.EditKeyPressed"
-        )
-        any_key = _qt_value(
-            QAbstractItemView, "AnyKeyPressed", "EditTrigger.AnyKeyPressed"
-        )
-        double_click = _qt_value(
-            QAbstractItemView, "DoubleClicked", "EditTrigger.DoubleClicked"
-        )
-        self.table.setEditTriggers(edit_key | any_key | double_click)
+        self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.table.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.table.customContextMenuRequested.connect(self._context_menu)
         self.table.setDragEnabled(True)
         self.table.setAcceptDrops(True)
         self.table.setDropIndicatorShown(True)
@@ -761,10 +835,16 @@ class AntibodyMSATool(ToolInstance):
             header.setSectionResizeMode(i, QHeaderView.ResizeMode.Interactive)
             header.resizeSection(i, width)
         header.sectionResized.connect(self._meta_resized)
+        header.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        header.customContextMenuRequested.connect(self._header_context_menu)
+        header.sectionClicked.connect(
+            lambda section: self.sort_by_identity() if self.table_model.is_id(section) else None
+        )
         self.table.selectionModel().selectionChanged.connect(
             self._table_selection_changed
         )
         self.copy_shortcut = QShortcut(QKeySequence.Copy, self.table)
+        self.copy_shortcut.setContext(Qt.ShortcutContext.WidgetShortcut)
         self.copy_shortcut.activated.connect(self.copy_selected_sequences)
         outer.addWidget(self.table, 1)
 
@@ -793,6 +873,33 @@ class AntibodyMSATool(ToolInstance):
         self.session.logger.status(message)
         if log:
             self.session.logger.info(message)
+
+    def _select_ruler_position(self, index, modifiers):
+        from Qt.QtCore import QItemSelection, QItemSelectionModel, Qt
+
+        model = self.table_model
+        column = model.sequence_column(index)
+        if column >= self.layout.width:
+            return
+        selection = self.table.selectionModel()
+        flags = QItemSelectionModel.SelectionFlag
+        anchor = selection.currentIndex()
+        start = column
+        if (modifiers & Qt.KeyboardModifier.ShiftModifier and anchor.isValid()
+                and self.layout.row(anchor.row()) == -2
+                and anchor.column() >= model.META_COLUMNS and not model.is_id(anchor.column())):
+            start = model.sequence_column(anchor)
+        else:
+            selection.setCurrentIndex(index, flags.NoUpdate)
+        first, last = sorted((start, column))
+        cells = QItemSelection()
+        while first <= last:
+            end = min(last, first + self.layout.span - first % self.layout.span - 1)
+            cells.select(model.residue_index(0, first),
+                         model.residue_index(self.layout.rows - 1, end))
+            first = end + 1
+        toggle = modifiers & Qt.KeyboardModifier.ControlModifier
+        selection.select(cells, flags.Toggle if toggle else flags.ClearAndSelect)
 
     def _selected_cells(self):
         """Return selection in stable row-ID/column coordinates."""
@@ -964,6 +1071,8 @@ class AntibodyMSATool(ToolInstance):
         self._reset_find()
 
     def _refresh(self, *, preserve_selection=False):
+        if self._edit_generation != self.workspace.generation:
+            self._clear_edit_history()
         self._refresh_reference_combo()
         self._update_columns()
         self.empty_banner.setVisible(not self.workspace.rows)
@@ -1377,14 +1486,236 @@ class AntibodyMSATool(ToolInstance):
             % (len(duplicated), "" if len(duplicated) == 1 else "s")
         )
 
-    def _sequence_edited(self, row):
-        self._refresh_reference_combo()
-        self._update_columns()
-        self._reflow(force=True)
-        self._status(
-            "%s was edited and detached from structure mapping; its numbering was cleared."
-            % row.name
+    def sort_by_identity(self):
+        self.sort_rows("Identity", descending=True)
+
+    def sort_rows(self, field, descending=False):
+        reference = self.reference_row()
+        rows = self.workspace.rows
+        if not rows:
+            return
+        selected = self._selected_cells()
+        scores = {row.row_id: score for row, score in zip(rows, self.identities)}
+        keys = {
+            "Sequence name": lambda row: row.name.casefold(),
+            "Chain type": lambda row: (row.chain_type or "").casefold(),
+            "Source": lambda row: _source_label(row).casefold(),
+            "Identity": lambda row: scores[row.row_id],
+            "Sequence length": lambda row: len(row.sequence),
+        }
+        rows.sort(key=keys[field], reverse=descending)
+        if field == "Identity":
+            rows.sort(key=lambda row: row is not reference)
+        elif field == "Chain type":
+            rows.sort(key=lambda row: not row.chain_type)
+        self._refresh()
+        self._restore_selected_cells(selected)
+        self._status("Sorted by %s (%s)." % (field.lower(), "descending" if descending else "ascending"))
+
+    def _header_context_menu(self, point):
+        from Qt.QtWidgets import QMenu
+
+        header = self.table.horizontalHeader()
+        section = header.logicalIndexAt(point)
+        if section < 0 or not self.workspace.rows:
+            return
+        primary = None
+        if section < self.table_model.META_COLUMNS:
+            primary = SORT_FIELDS[section]
+        elif self.table_model.is_id(section):
+            primary = "Identity"
+
+        menu = QMenu(header)
+
+        def add_directions(parent, field):
+            labels = ("A → Z", "Z → A")
+            if field == "Identity":
+                labels = ("Lowest first", "Highest first")
+            elif field == "Sequence length":
+                labels = ("Shortest first", "Longest first")
+            for descending, label in enumerate(labels):
+                parent.addAction(label).triggered.connect(
+                    lambda checked=False, reverse=bool(descending): self.sort_rows(field, reverse)
+                )
+
+        if primary:
+            menu.addSection("Sort by " + primary.lower())
+            add_directions(menu, primary)
+            menu.addSeparator()
+        menu.addSection("Sort by")
+        for field in SORT_FIELDS:
+            if field != primary:
+                add_directions(menu.addMenu(field), field)
+        menu.aboutToHide.connect(menu.deleteLater)
+        menu.popup(header.viewport().mapToGlobal(point))
+
+    def _context_menu(self, point):
+        from Qt.QtCore import QItemSelectionModel
+        from Qt.QtWidgets import QMenu
+
+        index = self.table.indexAt(point)
+        i = self._workspace_row_index(index.row())
+        if i is None:
+            return
+        row = self.workspace.rows[i]
+        if self.table_model.is_id(index.column()):
+            index = self.table_model.index(index.row(), 0)
+        selection = self.table.selectionModel()
+        flags = QItemSelectionModel.SelectionFlag
+        selection.setCurrentIndex(index, flags.NoUpdate if selection.isSelected(index)
+                                  else flags.ClearAndSelect)
+        menu = QMenu(self.table)
+        menu.addAction("Set as reference").triggered.connect(
+            lambda: self.reference_combo.setCurrentIndex(self.reference_combo.findData(row.row_id))
         )
+        menu.addAction(self.sort_action)
+        menu.addSeparator()
+        menu.addAction("Copy").triggered.connect(self.copy_selected_sequences)
+        menu.addAction("Paint selected…").triggered.connect(self.choose_highlight)
+        menu.addAction("Clear highlights").triggered.connect(lambda: self.paint_selected(None))
+        menu.addAction("Select in structure").triggered.connect(
+            lambda: self._table_selection_changed(include_rows=True)
+        )
+        menu.addSeparator()
+        menu.addAction(self.edit_mode)
+        menu.addAction("Duplicate").triggered.connect(self.duplicate_selected_rows)
+        menu.addAction("Remove").triggered.connect(self.remove_selected_rows)
+        menu.aboutToHide.connect(menu.deleteLater)
+        menu.popup(self.table.viewport().mapToGlobal(point))
+
+    def _toggle_edit(self, enabled):
+        self.edit_style.setVisible(enabled)
+        self.table.setFocus()
+        self._status(
+            "Edit: type or paste residues, Space inserts a gap, Delete removes a column, "
+            "Esc exits. Sequence changes detach the row from its structure."
+            if enabled else "Sequence editing off."
+        )
+
+    def _edit_key(self, event):
+        from Qt.QtCore import Qt
+        from Qt.QtGui import QKeySequence
+        from Qt.QtWidgets import QApplication
+
+        key = event.key()
+        if key == Qt.Key.Key_Escape:
+            self.edit_mode.setChecked(False)
+            return True
+        if event.matches(QKeySequence.StandardKey.Undo):
+            self.undo_sequence()
+            return True
+        if event.matches(QKeySequence.StandardKey.Redo):
+            self.redo_sequence()
+            return True
+        index = self.table.currentIndex()
+        i = self._workspace_row_index(index.row())
+        if (i is None or index.column() < self.table_model.META_COLUMNS
+                or self.table_model.is_id(index.column())):
+            return False
+        column = self.table_model.sequence_column(index)
+        insert = self.edit_style.currentIndex() == 1
+        if event.matches(QKeySequence.StandardKey.Paste):
+            text = "".join(QApplication.clipboard().text().split()).upper()
+            if not text:
+                return True
+        elif event.modifiers() & ~Qt.KeyboardModifier.ShiftModifier:
+            return False
+        elif key in (Qt.Key.Key_Delete, Qt.Key.Key_Backspace):
+            if key == Qt.Key.Key_Backspace:
+                column -= 1
+            text = ""
+            insert = False
+        elif key == Qt.Key.Key_Space:
+            text, insert = "-", True
+        elif key in (Qt.Key.Key_Left, Qt.Key.Key_Right):
+            target = column + (1 if key == Qt.Key.Key_Right else -1)
+            if 0 <= target < len(self.workspace.rows[i].aligned):
+                self.table.setCurrentIndex(self.table_model.residue_index(i, target))
+            return True
+        else:
+            text = event.text().upper()
+            if not text or not (text.isalpha() or text in ("-", "*", ".")):
+                return False
+        self.edit_sequence(i, column, text, insert=insert)
+        return True
+
+    def _edit_state(self, row, column):
+        saved = copy(row)
+        saved.highlights = row.highlights.copy()
+        return saved, column, {r.row_id: r.aligned for r in self.workspace.rows}
+
+    def _clear_edit_history(self):
+        self._undo_edits.clear()
+        self._redo_edits.clear()
+        self.undo_edit.setEnabled(False)
+        self.redo_edit.setEnabled(False)
+        self._edit_generation = self.workspace.generation
+
+    def edit_sequence(self, i, column, text, *, insert=False):
+        row = self.workspace.rows[i]
+        if not self.edit_mode.isChecked() or not 0 <= column < len(row.aligned):
+            return False
+        before = self._edit_state(row, column)
+        stop = column if insert else min(len(row.aligned), column + max(1, len(text)))
+        try:
+            row.edit_range(column, stop, text)
+        except ValueError as error:
+            self._status(str(error))
+            return False
+        if row.aligned != before[0].aligned:
+            # Consume trailing alignment padding before extending other rows.
+            width = max(len(row.aligned.rstrip("-")), len(before[0].aligned))
+            row.aligned = row.aligned[:width]
+            width = max(len(r.aligned) for r in self.workspace.rows)
+            for other in self.workspace.rows:
+                other.aligned = other.aligned.ljust(width, "-")
+            self._undo_edits.append(before)
+            del self._undo_edits[:-100]
+            self._redo_edits.clear()
+            self._finish_edit(row, column + len(text))
+        else:
+            self._edit_cursor(i, column + len(text))
+        return True
+
+    def _edit_cursor(self, i, column):
+        column = min(column, len(self.workspace.rows[i].aligned) - 1)
+        self.table.setCurrentIndex(self.table_model.residue_index(i, column))
+
+    def _finish_edit(self, row, column):
+        self.workspace.generation += 1
+        self._edit_generation = self.workspace.generation
+        self.undo_edit.setEnabled(bool(self._undo_edits))
+        self.redo_edit.setEnabled(bool(self._redo_edits))
+        self._refresh()
+        i = next(i for i, r in enumerate(self.workspace.rows) if r is row)
+        self._edit_cursor(i, column)
+        self._status("%s · %d residues%s" % (
+            row.name, len(row.sequence), " · detached" if row.detached else ""
+        ))
+
+    def _restore_edit(self, source, destination):
+        if not source or self._edit_generation != self.workspace.generation:
+            return
+        saved, column, aligned = source.pop()
+        row = next(r for r in self.workspace.rows if r.row_id == saved.row_id)
+        current = self.table.currentIndex()
+        cursor = column
+        i = self._workspace_row_index(current.row())
+        if (i is not None and self.workspace.rows[i] is row
+                and current.column() >= self.table_model.META_COLUMNS
+                and not self.table_model.is_id(current.column())):
+            cursor = self.table_model.sequence_column(current)
+        destination.append(self._edit_state(row, cursor))
+        row.__dict__.update(vars(saved))
+        for other in self.workspace.rows:
+            other.aligned = aligned[other.row_id]
+        self._finish_edit(row, column)
+
+    def undo_sequence(self):
+        self._restore_edit(self._undo_edits, self._redo_edits)
+
+    def redo_sequence(self):
+        self._restore_edit(self._redo_edits, self._undo_edits)
 
     def remove_rows(self, row_ids, *, realign=True):
         before = len(self.workspace.rows)
@@ -1503,6 +1834,7 @@ class AntibodyMSATool(ToolInstance):
                 self._status("Structural alignment failed: %s" % error, log=True)
                 return
             self._alignment_mode = method
+            self._clear_edit_history()
             self._refresh()
             self._status("Structurally aligned %d chains." % len(rows))
             return
@@ -1548,6 +1880,7 @@ class AntibodyMSATool(ToolInstance):
         if not applied:
             self._status("Discarded an obsolete alignment result.")
             return
+        self._clear_edit_history()
         self._refresh()
         self._status("Locally aligned %d sequences." % len(self.workspace.rows))
 
@@ -1605,17 +1938,19 @@ class AntibodyMSATool(ToolInstance):
 
         job.signals.finished.connect(cleanup)
 
-    def _table_selection_changed(self, *_):
+    def _table_selection_changed(self, *_, include_rows=False):
         if self._updating_selection:
             return
         residues = []
         for index in self.table.selectionModel().selectedIndexes():
-            if index.column() < self.table_model.META_COLUMNS:
-                continue
             workspace_row = self._workspace_row_index(index.row())
             if workspace_row is None:
                 continue
             row = self.workspace.rows[workspace_row]
+            if index.column() < self.table_model.META_COLUMNS:
+                if include_rows:
+                    residues.extend(r for r in row.residues if r is not None and not r.deleted)
+                continue
             residue = row.residue_at_column(self.table_model.sequence_column(index))
             if residue is not None and not getattr(residue, "deleted", False):
                 residues.append(residue)
@@ -1692,6 +2027,8 @@ class AntibodyMSATool(ToolInstance):
         )
 
     def _models_removed(self, _trigger, models):
+        # Undo must never reattach a previously edited row to a closed model.
+        self._clear_edit_history()
         removed = set(models)
         changed = False
         for row in self.workspace.rows:

@@ -44,18 +44,34 @@ class WorkspaceRow:
     highlights: dict[int, str] = field(default_factory=dict)
 
     def replace_symbol(self, column, symbol):
-        """Keep highlights attached to ungapped residues across gap edits."""
-        old = self.aligned[column]
-        if (old == "-") != (symbol == "-"):
-            start = column - self.aligned.count("-", 0, column)
-            delta = 1 if old == "-" else -1
+        self.edit_range(column, column + 1, symbol)
+
+    def edit_range(self, start, stop, text):
+        """Replace aligned columns while keeping gap-only edits mapped to the structure."""
+        if not 0 <= start <= stop <= len(self.aligned) or (text and not _AA.fullmatch(text)):
+            raise ValueError("Enter amino-acid letters, * or gaps.")
+        text = text.replace(".", "-")
+        aligned = self.aligned[:start] + text + self.aligned[stop:]
+        sequence = aligned.replace("-", "")
+        if not sequence:
+            raise ValueError("A sequence cannot consist entirely of gaps.")
+        if sequence != self.sequence:
+            first = start - self.aligned.count("-", 0, start)
+            end = stop - self.aligned.count("-", 0, stop)
+            delta = len(sequence) - len(self.sequence)
             self.highlights = {
-                i if i < start else i + delta: color
+                i if i < end else i + delta: color
                 for i, color in self.highlights.items()
-                if delta > 0 or i != start
+                if i < first or i >= end or i < end + delta
             }
-        self.aligned = self.aligned[:column] + symbol + self.aligned[column + 1:]
-        self.sequence = self.aligned.replace("-", "")
+            self.chain = self.model_id = self.chain_id = self.chain_type = None
+            self.residues = []
+            self.detached = True
+            self.source = RowSource.FASTA
+            self.annotations = {}
+            self.numbering_error = "Edited; numbering needs refresh"
+        self.aligned = aligned
+        self.sequence = sequence
 
     def __post_init__(self):
         self.sequence = normalize_sequence(self.sequence)
