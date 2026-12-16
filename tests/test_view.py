@@ -10,7 +10,8 @@ from src.palette import CDR_COLORS
 from src.workspace import AlignmentWorkspace, ResidueAnnotation
 
 
-def test_wrapped_table(monkeypatch, tmp_path):
+@pytest.fixture
+def qt_host(monkeypatch):
     monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
     qt = pytest.importorskip("PySide6")
     from PySide6 import QtCore, QtGui, QtWidgets
@@ -33,7 +34,114 @@ def test_wrapped_table(monkeypatch, tmp_path):
     ui = SimpleNamespace(MainToolWindow=lambda *a, **kw: Mock(ui_area=window))
     monkeypatch.setitem(sys.modules, "chimerax.ui", ui)
     monkeypatch.setattr(AntibodyMSATool, "_install_handlers", lambda self: None)
-    tool = AntibodyMSATool(Mock(), "Antibody MSA")
+    yield app, host, host_file, window
+    host.close()
+
+
+def test_alignment_tabs(qt_host, monkeypatch):
+    from PySide6 import QtWidgets
+    from src.tool import AntibodyMSATool
+    from src.cmd import abmsa_scale
+
+    app, host, _, _ = qt_host
+    session = Mock()
+    owner = AntibodyMSATool(session, "Antibody MSA")
+    session.tools.list.return_value = [owner]
+    host.show()
+    app.processEvents()
+    first = owner.active_view
+    row, _ = first.workspace.add_row("first", "ACDE")
+    row.highlights[0] = "#123456"
+    first._refresh()
+    owner.tabs.cornerWidget().click()
+    blank = owner.active_view
+    assert blank is not first and not blank.workspace.rows
+    abmsa_scale(session, 22)
+    assert blank.column_width == 22 and first.column_width == 15
+    owner.close_tab(1)
+    assert blank.closed and owner.active_view is first
+    duplicate = owner.duplicate_tab()
+    duplicate.clear_highlights()
+    assert row.highlights == {0: "#123456"}
+    duplicate.wrap_checkbox.setChecked(False)
+    owner.tabs.setTabText(1, "Comparison")
+    owner.tabs.tabBar().moveTab(1, 0)
+    state = owner.take_snapshot(session, None)
+    assert state["active_tab"] == 0
+    assert [page["title"] for page in state["tabs"]] == ["Comparison", "View 1"]
+    assert not state["tabs"][0]["wrap"] and state["tabs"][1]["wrap"]
+
+    def restore(snapshot):
+        area = QtWidgets.QWidget()
+        monkeypatch.setattr(sys.modules["chimerax.ui"], "MainToolWindow",
+                            lambda *a, **kw: Mock(ui_area=area))
+        return AntibodyMSATool.restore_snapshot(Mock(), snapshot)
+
+    restored = restore(state)
+    assert restored.tabs.count() == 2 and not restored.active_view.wrap_checkbox.isChecked()
+    restored.tabs.setCurrentIndex(1)
+    assert restored.active_view.workspace.rows[0].highlights == row.highlights
+    legacy = restore(first.snapshot())
+    assert legacy.tabs.count() == 1 and legacy.active_view.workspace.rows[0].sequence == "ACDE"
+
+
+def test_copy_sequences_context_menu(qt_host):
+    from src.tool import AntibodyMSATool
+    from src.workspace import RowSource
+
+    app, host, _, _ = qt_host
+    owner = AntibodyMSATool(Mock(), "Antibody MSA")
+    source = owner.active_view
+    chain = object()
+    first, _ = source.workspace.add_row(
+        "first", "AC", aligned="A-C", source=RowSource.STRUCTURE,
+        chain=chain, model_id="1", chain_id="A",
+    )
+    first.highlights[0] = "#123456"
+    source.workspace.add_row("skip", "AAA")
+    last, _ = source.workspace.add_row("last", "DEF")
+    source._refresh()
+    source.reference_combo.setCurrentIndex(2)
+    existing = owner.new_tab(name="Comparison")
+    existing.workspace.add_row("long", "ABCDE")
+    existing._refresh()
+    owner.tabs.setCurrentIndex(0)
+    host.show()
+    app.processEvents()
+    source._restore_selected_cells([(first.row_id, 3), (first.row_id, 5), (last.row_id, 4)])
+
+    def copy_to(name):
+        index = source.table_model.residue_index(0, 0)
+        source._context_menu(source.table.visualRect(index).center())
+        menu = app.activePopupWidget()
+        submenu = next(a.menu() for a in menu.actions() if a.text() == "Copy sequences to")
+        assert all(a.text() != "View 1" for a in submenu.actions())
+        next(a for a in submenu.actions() if a.text() == name).trigger()
+        menu.close()
+        app.processEvents()
+
+    copy_to("New tab")
+    new = owner.active_view
+    assert [r.aligned for r in new.workspace.rows] == ["A-C", "DEF"]
+    assert new.reference_row().name == "last"
+    assert new.workspace.rows[0].chain is chain
+    new.clear_highlights()
+    assert first.highlights == {0: "#123456"}
+    owner.tabs.setCurrentIndex(0)
+    copy_to("Comparison")
+    assert owner.active_view is existing
+    assert [r.aligned for r in existing.workspace.rows] == ["ABCDE", "A-C--", "DEF--"]
+    assert existing.workspace.copy_rows_from([first]) == []
+    assert first.aligned == "A-C"
+
+
+def test_wrapped_table(qt_host, tmp_path):
+    from PySide6 import QtCore, QtGui, QtWidgets
+    from src.tool import AntibodyMSATool
+
+    app, host, host_file, window = qt_host
+    owner = AntibodyMSATool(Mock(), "Antibody MSA")
+    tool = owner.active_view
     ws = tool.workspace
     row, _ = ws.add_row("first", "A" * 250)
     other, _ = ws.add_row("second", "A" * 180 + "Y" + "A" * 69)
@@ -97,7 +205,7 @@ def test_wrapped_table(monkeypatch, tmp_path):
     tool.table.selectionModel().select(index, QtCore.QItemSelectionModel.SelectionFlag.Select)
     tool.paint_selected("#123456")
     assert other.highlights == {180: "#123456"}
-    snapshot = tool.take_snapshot(tool.session, None)
+    snapshot = owner.take_snapshot(tool.session, None)["tabs"][0]
     restored = AlignmentWorkspace.restore(snapshot["workspace"])
     assert restored.rows[1].highlights == other.highlights
     tool.scale_spin.setValue(20)
@@ -164,7 +272,6 @@ def test_wrapped_table(monkeypatch, tmp_path):
     assert other.sequence.startswith("WC" + original[1])
     QTest.keyClick(tool.table, QtCore.Qt.Key.Key_Escape)
     assert not tool.edit_mode.isChecked()
-    host.close()
 
 
 def test_paint_follows_residues_across_gaps_and_edits():

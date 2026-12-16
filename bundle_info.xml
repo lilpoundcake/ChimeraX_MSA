@@ -1,4 +1,4 @@
-<BundleInfo name="ChimeraX-AntibodyMSA" version="0.6.1"
+<BundleInfo name="ChimeraX-AntibodyMSA" version="0.7.0"
             package="chimerax.antibody_msa" minSessionVersion="1"
             maxSessionVersion="1" limitedAPI="3.11">
   <Author>ChimeraX Antibody MSA contributors</Author>

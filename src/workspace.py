@@ -231,6 +231,26 @@ class AlignmentWorkspace:
         if len(self.rows) != before:
             self.generation += 1
 
+    def copy_rows_from(self, rows):
+        """Append independent rows, sharing only the live ChimeraX objects."""
+        added = []
+        for row in rows:
+            clone, created = self.add_row(
+                row.name, row.sequence, source=row.source, aligned=row.aligned,
+                chain_type=row.chain_type, model_id=row.model_id, chain_id=row.chain_id,
+                chain=row.chain, residues=list(row.residues), detached=row.detached,
+                numbering_error=row.numbering_error, annotations=deepcopy(row.annotations),
+                highlights=row.highlights.copy(),
+            )
+            if created:
+                added.append(clone)
+        if added:
+            # Keep both alignments' existing columns intact, including manual gap edits.
+            width = max(len(row.aligned) for row in self.rows)
+            for row in self.rows:
+                row.aligned = row.aligned.ljust(width, "-")
+        return added
+
     def duplicate(self, row_ids):
         """Insert detached copies directly after the requested rows."""
         wanted = set(row_ids)

@@ -1,14 +1,14 @@
 """``abmsa`` command registration."""
 
 
-def _tool(session):
+def abmsa_show(session):
     from .tool import AntibodyMSATool
 
     return AntibodyMSATool.get_or_create(session)
 
 
-def abmsa_show(session):
-    return _tool(session)
+def _tool(session):
+    return abmsa_show(session).active_view
 
 
 def abmsa_add(session, chains):
@@ -38,7 +38,7 @@ def abmsa_diagnose(session):
         "Antibody MSA diagnostics: uiReady=%s, controls=%d, rows=%d, "
         "shown=%s, floating=%s, area=%dx%d, layoutItems=%d"
         % (
-            tool._ui_ready,
+            tool.owner._ui_ready,
             tool._control_count,
             len(tool.workspace.rows),
             tool.tool_window.shown,

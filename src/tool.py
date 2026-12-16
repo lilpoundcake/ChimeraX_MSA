@@ -37,14 +37,15 @@ def _qt_value(container, legacy_name, scoped_name):
 class _AsyncCall:
     """Run a blocking operation and marshal its result back to Qt's GUI thread."""
 
-    def __init__(self, parent, operation, callback):
-        from Qt.QtCore import QObject, Signal
+    def __init__(self, operation, callback):
+        from Qt.QtCore import QObject, Signal, Qt
 
         class Signals(QObject):
             finished = Signal(object, object)
 
-        self.signals = Signals(parent)
-        self.signals.finished.connect(callback)
+        # A tab can be closed while its worker is still running.
+        self.signals = Signals()
+        self.signals.finished.connect(callback, Qt.ConnectionType.QueuedConnection)
 
         def run():
             try:
@@ -468,9 +469,167 @@ class AntibodyMSATool(ToolInstance):
         instance.tool_window.shown = True
         return instance
 
-    def __init__(self, session, tool_name, *, workspace=None, palette=None):
+    def __init__(self, session, tool_name, *, workspace=None, palette=None, snapshot=None):
         super().__init__(session, tool_name)
         self.display_name = "Antibody MSA"
+        self._ui_ready = False
+        self._selection_handler = None
+        self._model_handler = None
+        self._numbering_engine = None
+        self._numbering_lock = threading.Lock()
+        self._views = {}
+        self._next_view = 1
+        from chimerax.ui import MainToolWindow
+        from Qt.QtWidgets import QTabWidget, QToolButton, QVBoxLayout
+
+        self.tool_window = MainToolWindow(self, close_destroys=False)
+        try:
+            outer = QVBoxLayout()
+            self.tool_window.ui_area.setLayout(outer)
+            outer.setContentsMargins(0, 0, 0, 0)
+            self.tabs = QTabWidget()
+            self.tabs.setDocumentMode(True)
+            self.tabs.setMovable(True)
+            self.tabs.setTabsClosable(True)
+            self.tabs.tabCloseRequested.connect(self.close_tab)
+            self.tabs.tabBarDoubleClicked.connect(self.rename_tab)
+            self.tabs.currentChanged.connect(self._tab_changed)
+            plus = QToolButton()
+            plus.setText("+")
+            plus.setToolTip("New alignment tab")
+            plus.setAutoRaise(True)
+            plus.clicked.connect(lambda: self.new_tab())
+            self.tabs.setCornerWidget(plus)
+            outer.addWidget(self.tabs)
+            if snapshot:
+                # Older sessions stored a single alignment directly on the tool.
+                for data in snapshot.get("tabs") or [snapshot]:
+                    self.new_tab(data=data, name=data.get("title"))
+                self.tabs.setCurrentIndex(snapshot.get("active_tab", 0))
+            else:
+                self.new_tab(workspace=workspace, palette=palette)
+            self._install_handlers()
+            self.tool_window.manage("side")
+            self._ui_ready = True
+        except Exception:
+            self.delete()
+            raise
+
+    @property
+    def active_view(self):
+        return self._views.get(self.tabs.currentWidget())
+
+    def new_tab(self, *, name=None, data=None, workspace=None, palette=None):
+        from Qt.QtWidgets import QWidget
+
+        if not name:
+            titles = {self.tabs.tabText(i) for i in range(self.tabs.count())}
+            while "View %d" % self._next_view in titles:
+                self._next_view += 1
+            name = "View %d" % self._next_view
+            self._next_view += 1
+        page = QWidget()
+        if data is None:
+            view = AlignmentView(self, page, workspace=workspace, palette=palette)
+        else:
+            view = AlignmentView.restore(self, page, data)
+        self._views[page] = view
+        self.tabs.addTab(page, name)
+        self.tabs.setCurrentWidget(page)
+        return view
+
+    def duplicate_tab(self):
+        name = self.tabs.tabText(self.tabs.currentIndex())
+        return self.new_tab(name=name + " copy", data=self.active_view.snapshot())
+
+    def rename_tab(self, index):
+        from Qt.QtWidgets import QInputDialog
+
+        if index < 0:
+            return
+        title, ok = QInputDialog.getText(self.tabs, "Rename tab", "Name:", text=self.tabs.tabText(index))
+        if ok and title.strip():
+            self.tabs.setTabText(index, title.strip())
+
+    def close_tab(self, index):
+        from Qt.QtWidgets import QMessageBox
+
+        page = self.tabs.widget(index)
+        if page is None:
+            return
+        view = self._views[page]
+        if view.workspace.rows:
+            answer = QMessageBox.question(
+                self.tabs, "Close alignment", 'Close "%s" and discard its alignment?' % self.tabs.tabText(index)
+            )
+            if answer != QMessageBox.StandardButton.Yes:
+                return
+        view.closed = True
+        self.tabs.removeTab(index)
+        del self._views[page]
+        page.deleteLater()
+        if not self.tabs.count():
+            self.new_tab()
+
+    def _tab_changed(self, index):
+        if index >= 0:
+            view = self.active_view
+            view.reflow_timer.start(0)
+            if self._ui_ready and view.table.selectedIndexes():
+                view._table_selection_changed()
+
+    def _install_handlers(self):
+        from chimerax.core.selection import SELECTION_CHANGED
+        from chimerax.core.models import REMOVE_MODELS
+
+        self._selection_handler = self.session.triggers.add_handler(
+            SELECTION_CHANGED, self._structure_selection_changed
+        )
+        self._model_handler = self.session.triggers.add_handler(REMOVE_MODELS, self._models_removed)
+
+    def _structure_selection_changed(self, *args):
+        if self.active_view:
+            self.active_view._structure_selection_changed(*args)
+
+    def _models_removed(self, trigger, models):
+        for view in self._views.values():
+            view._models_removed(trigger, models)
+
+    def take_snapshot(self, session, flags):
+        return {
+            "version": 2,
+            "active_tab": self.tabs.currentIndex(),
+            "tabs": [
+                dict(self._views[self.tabs.widget(i)].snapshot(), title=self.tabs.tabText(i))
+                for i in range(self.tabs.count())
+            ],
+        }
+
+    @classmethod
+    def restore_snapshot(cls, session, data):
+        tool = cls(session, "Antibody MSA", snapshot=data)
+        cls._instance_by_session[session] = tool
+        return tool
+
+    def delete(self):
+        for view in self._views.values():
+            view.closed = True
+        for handler in (self._selection_handler, self._model_handler):
+            if handler is not None:
+                handler.remove()
+        self._instance_by_session.pop(self.session, None)
+        super().delete()
+
+
+class AlignmentView:
+    """One alignment tab, with its own UI, workspace and pending jobs."""
+
+    def __init__(self, owner, page, *, workspace=None, palette=None):
+        self.owner = owner
+        self.session = owner.session
+        self.page = page
+        self.tool_window = owner.tool_window
+        self.closed = False
         self.workspace = workspace or AlignmentWorkspace()
         self.palette = palette or self._default_palette()
         self.show_consensus = True
@@ -489,33 +648,10 @@ class AntibodyMSATool(ToolInstance):
         self._alignment_request = 0
         self._alignment_mode = "numbering"
         self.picture_scale = 2
-        self._numbering_engine = None
-        self._numbering_lock = threading.Lock()
         self._alignment_lock = threading.Lock()
         self._async_jobs = set()
         self._updating_selection = False
-        self._selection_handler = None
-        self._model_handler = None
-        self._ui_ready = False
-
-        from chimerax.ui import MainToolWindow
-
-        self.tool_window = MainToolWindow(self, close_destroys=False)
-        try:
-            self._build_ui()
-            self._install_handlers()
-            self.tool_window.manage("side")
-            self._ui_ready = True
-            self.session.logger.info(
-                "Antibody MSA UI initialized with %d controls and %d rows"
-                % (self._control_count, len(self.workspace.rows))
-            )
-        except Exception:
-            # Avoid leaving another unusable blank ToolInstance in the session.
-            try:
-                super().delete()
-            finally:
-                raise
+        self._build_ui()
 
     def _default_palette(self):
         path = Path(__file__).parent / "data" / "default.csmsa"
@@ -542,15 +678,11 @@ class AntibodyMSATool(ToolInstance):
             QWidget,
         )
 
-        # MainToolWindow.ui_area is already the content widget.  Attach the
-        # layout directly, as recommended by the ChimeraX tool API; an extra
-        # wrapper widget can end up with a zero-sized geometry in some dock
-        # configurations.
         outer = QVBoxLayout()
         outer.setContentsMargins(4, 0, 4, 4)
         outer.setSpacing(0)
-        self.tool_window.ui_area.setLayout(outer)
-        self.tool_window.ui_area.setMinimumSize(640, 260)
+        self.page.setLayout(outer)
+        self.page.setMinimumSize(640, 260)
 
         class ControlRow(QHBoxLayout):
             """Share the transparent margins around native macOS controls."""
@@ -623,6 +755,11 @@ class AntibodyMSATool(ToolInstance):
             self._control_count += 1
             return item
 
+        action(file_menu, "New tab", self.owner.new_tab)
+        action(file_menu, "Duplicate tab", self.owner.duplicate_tab)
+        action(file_menu, "Rename tab…", lambda: self.owner.rename_tab(self.owner.tabs.currentIndex()))
+        action(file_menu, "Close tab", lambda: self.owner.close_tab(self.owner.tabs.currentIndex()))
+        file_menu.addSeparator()
         action(file_menu, "Add Selected", self.add_selected_chains)
         action(file_menu, "Add Open Chains…", self.show_chain_picker)
         action(file_menu, "Import FASTA…", self.import_fasta_dialog)
@@ -674,7 +811,7 @@ class AntibodyMSATool(ToolInstance):
         self.find_edit.setClearButtonEnabled(True)
         self.find_edit.textChanged.connect(self._reset_find)
         self.find_edit.returnPressed.connect(self.find_motif)
-        self.find_shortcut = QShortcut(QKeySequence.Find, self.tool_window.ui_area)
+        self.find_shortcut = QShortcut(QKeySequence.Find, self.page)
         self.find_shortcut.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
         self.find_shortcut.activated.connect(self.focus_find)
         search_controls.addWidget(self.find_edit, 1)
@@ -777,7 +914,7 @@ class AntibodyMSATool(ToolInstance):
             row.invalidate()
         outer.addWidget(self.empty_banner)
 
-        self.reflow_timer = QTimer(self.tool_window.ui_area)
+        self.reflow_timer = QTimer(self.page)
         self.reflow_timer.setSingleShot(True)
         self.reflow_timer.timeout.connect(self._reflow)
         tool = self
@@ -860,21 +997,10 @@ class AntibodyMSATool(ToolInstance):
         self._refresh_reference_combo()
         self.set_column_width(self.column_width)
 
-    def _install_handlers(self):
-        from chimerax.core.selection import SELECTION_CHANGED
-
-        self._selection_handler = self.session.triggers.add_handler(
-            SELECTION_CHANGED, self._structure_selection_changed
-        )
-        from chimerax.core.models import REMOVE_MODELS
-
-        self._model_handler = self.session.triggers.add_handler(
-            REMOVE_MODELS, self._models_removed
-        )
-
     def _status(self, message, *, log=False):
         self.status_label.setText(message)
-        self.session.logger.status(message)
+        if self.owner.active_view is self:
+            self.session.logger.status(message)
         if log:
             self.session.logger.info(message)
 
@@ -1553,6 +1679,38 @@ class AntibodyMSATool(ToolInstance):
         menu.aboutToHide.connect(menu.deleteLater)
         menu.popup(header.viewport().mapToGlobal(point))
 
+    def copy_sequences_to(self, target=None):
+        selected_ids = {row_id for row_id, _ in self._selected_cells()}
+        rows = [row for row in self.workspace.rows if row.row_id in selected_ids]
+        if not rows or target is self or (target is not None and target.closed):
+            return
+        new_tab = target is None
+        if new_tab:
+            workspace = AlignmentWorkspace()
+            workspace.scheme = self.workspace.scheme
+            workspace.color_mode = self.workspace.color_mode
+            target = self.owner.new_tab(workspace=workspace, palette=self.palette)
+        added = target.workspace.copy_rows_from(rows)
+        if not added:
+            self._status("The selected chains are already in the destination tab.")
+            return
+        target._refresh()
+        if new_tab:
+            reference = self.reference_row()
+            for source, clone in zip(rows, added):
+                if source is reference:
+                    target.reference_combo.setCurrentIndex(target.reference_combo.findData(clone.row_id))
+                    break
+        self.owner.tabs.setCurrentWidget(target.page)
+        target._restore_selected_cells([(row.row_id, 0) for row in added])
+        first = len(target.workspace.rows) - len(added)
+        y, _ = target.layout.cell(first, 0)
+        target.table.scrollTo(target.table_model.index(y, 0))
+        message = "Copied %d sequence(s)." % len(added)
+        if len(added) < len(rows):
+            message += " Skipped %d existing chain(s)." % (len(rows) - len(added))
+        target._status(message)
+
     def _context_menu(self, point):
         from Qt.QtCore import QItemSelectionModel
         from Qt.QtWidgets import QMenu
@@ -1575,6 +1733,19 @@ class AntibodyMSATool(ToolInstance):
         menu.addAction(self.sort_action)
         menu.addSeparator()
         menu.addAction("Copy").triggered.connect(self.copy_selected_sequences)
+        destinations = menu.addMenu("Copy sequences to")
+        destinations.addAction("New tab").triggered.connect(lambda: self.copy_sequences_to())
+        tabs = self.owner.tabs
+        if tabs.count() > 1:
+            destinations.addSeparator()
+        for tab in range(tabs.count()):
+            page = tabs.widget(tab)
+            if page is self.page:
+                continue
+            target = self.owner._views[page]
+            destinations.addAction(tabs.tabText(tab)).triggered.connect(
+                lambda checked=False, view=target: self.copy_sequences_to(view)
+            )
         menu.addAction("Paint selected…").triggered.connect(self.choose_highlight)
         menu.addAction("Clear highlights").triggered.connect(lambda: self.paint_selected(None))
         menu.addAction("Select in structure").triggered.connect(
@@ -1897,12 +2068,12 @@ class AntibodyMSATool(ToolInstance):
         self._status("Applying antibody numbering…")
 
         def operation():
-            if self._numbering_engine is None:
-                from .numbering import NumberingEngine
+            with self.owner._numbering_lock:
+                if self.owner._numbering_engine is None:
+                    from .numbering import NumberingEngine
 
-                self._numbering_engine = NumberingEngine()
-            with self._numbering_lock:
-                return self._numbering_engine.number(named)
+                    self.owner._numbering_engine = NumberingEngine()
+                return self.owner._numbering_engine.number(named)
 
         self._run_async(
             operation,
@@ -1934,16 +2105,16 @@ class AntibodyMSATool(ToolInstance):
             self.realign()
 
     def _run_async(self, operation, callback):
-        job = _AsyncCall(self.tool_window.ui_area, operation, callback)
+        def finish(result, error):
+            self._async_jobs.discard(job)
+            if not self.closed:
+                callback(result, error)
+
+        job = _AsyncCall(operation, finish)
         self._async_jobs.add(job)
 
-        def cleanup(*_):
-            self._async_jobs.discard(job)
-
-        job.signals.finished.connect(cleanup)
-
     def _table_selection_changed(self, *_, include_rows=False):
-        if self._updating_selection:
+        if self.closed or self._updating_selection or self.owner.active_view is not self:
             return
         residues = []
         for index in self.table.selectionModel().selectedIndexes():
@@ -2046,7 +2217,7 @@ class AntibodyMSATool(ToolInstance):
             self._refresh()
             self._status("Closed structures were retained as detached sequence rows.")
 
-    def take_snapshot(self, session, flags):
+    def snapshot(self):
         return {
             "version": 1,
             "workspace": self.workspace.snapshot(),
@@ -2064,7 +2235,7 @@ class AntibodyMSATool(ToolInstance):
         }
 
     @classmethod
-    def restore_snapshot(cls, session, data):
+    def restore(cls, owner, page, data):
         workspace = AlignmentWorkspace.restore(data.get("workspace", {}))
         from .numbering import refresh_workspace_regions
 
@@ -2073,7 +2244,7 @@ class AntibodyMSATool(ToolInstance):
             data.get("palette", "AMINO\n*=#ffffff\n"),
             name=data.get("palette_name", "Restored"),
         )
-        tool = cls(session, "Antibody MSA", workspace=workspace, palette=palette)
+        tool = cls(owner, page, workspace=workspace, palette=palette)
         tool.consensus_checkbox.setChecked(data.get("show_consensus", True))
         tool.hide_numbers_button.setChecked(not data.get("show_numbering", True))
         tool.scale_spin.setValue(data.get("column_width", 15))
@@ -2087,7 +2258,6 @@ class AntibodyMSATool(ToolInstance):
         reference_index = tool.reference_combo.findData(data.get("reference_row_id"))
         if reference_index >= 0:
             tool.reference_combo.setCurrentIndex(reference_index)
-        cls._instance_by_session[session] = tool
         tool._relink_restored_rows()
         return tool
 
@@ -2113,14 +2283,6 @@ class AntibodyMSATool(ToolInstance):
                 row.chain = matches[0]
                 row.residues = list(matches[0].residues)
                 row.detached = False
+            else:
+                row.detached = True
         self._refresh()
-
-    def delete(self):
-        for handler in (self._selection_handler, self._model_handler):
-            if handler is not None:
-                try:
-                    handler.remove()
-                except Exception:
-                    pass
-        self._instance_by_session.pop(self.session, None)
-        super().delete()
