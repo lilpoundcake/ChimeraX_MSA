@@ -168,6 +168,56 @@ def test_copy_sequences_context_menu(qt_host):
     assert first.aligned == "A-C"
 
 
+def test_sequence_selection_across_wraps(qt_host):
+    from PySide6 import QtCore
+    from PySide6.QtTest import QTest
+    from src.tool import AntibodyMSATool
+
+    app, host, _, _ = qt_host
+    owner = AntibodyMSATool(Mock(), "Antibody MSA")
+    view = owner.active_view
+    for symbol in "ACDE":
+        view.workspace.add_row(symbol, symbol * 249)
+    view._refresh()
+    host.resize(1000, 900)
+    host.show()
+    app.processEvents()
+    app.processEvents()
+    table, model = view.table, view.table_model
+    span = view.layout.span
+    assert 5 < span < 124
+    left = QtCore.Qt.MouseButton.LeftButton
+    modifiers = QtCore.Qt.KeyboardModifier
+
+    def click_label(row, block, modifier=modifiers.NoModifier):
+        y, _ = view.layout.cell(row, span * block)
+        point = table.visualRect(model.index(y, 0)).center()
+        QTest.mouseClick(table.viewport(), left, modifier, point)
+
+    click_label(1, 1)
+    assert view.selected_sequence_text() == "C" * 249
+    assert all(table.selectionModel().isSelected(model.residue_index(1, c)) for c in range(249))
+    click_label(2, 0, modifiers.ShiftModifier)
+    assert view.selected_sequence_text().splitlines() == ["C" * 249, "D" * 249]
+    click_label(1, 0, modifiers.ControlModifier)
+    assert view.selected_sequence_text() == "D" * 249
+    view.wrap_checkbox.setChecked(False)
+    assert table.selectionModel().isSelected(model.residue_index(2, 248))
+    view.wrap_checkbox.setChecked(True)
+    app.processEvents()
+    span = view.layout.span
+    start = table.visualRect(model.residue_index(1, span - 2)).center()
+    end = table.visualRect(model.residue_index(1, span + 2)).center()
+    QTest.mousePress(table.viewport(), left, pos=start)
+    QTest.mouseMove(table.viewport(), end)
+    QTest.mouseRelease(table.viewport(), left, pos=end)
+    assert view.selected_sequence_text() == "CCCCC"
+    QTest.mousePress(table.viewport(), left, pos=end)
+    QTest.mouseMove(table.viewport(), start)
+    QTest.mouseRelease(table.viewport(), left, pos=start)
+    assert view.selected_sequence_text() == "CCCCC"
+
+
 def test_wrapped_table(qt_host, tmp_path):
     from PySide6 import QtCore, QtGui, QtWidgets
     from src.tool import AntibodyMSATool

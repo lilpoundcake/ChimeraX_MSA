@@ -927,10 +927,26 @@ class AlignmentView:
 
         class Table(QTableView):
             ruler_drag = None
+            row_press = None
+            row_anchor = None
 
             def mousePressEvent(self, event):
                 self.ruler_drag = None
+                self.row_press = None
+                self.collapse_on_release = False
                 index = self.indexAt(event.position().toPoint())
+                if (event.button() == Qt.MouseButton.LeftButton and index.isValid()
+                        and index.column() < tool.table_model.META_COLUMNS
+                        and tool._workspace_row_index(index.row()) is not None):
+                    self.row_press = event.position().toPoint()
+                    self.collapse_on_release = (
+                        event.modifiers() == Qt.KeyboardModifier.NoModifier
+                        and self.selectionModel().isSelected(index)
+                    )
+                    if not self.collapse_on_release:
+                        tool._select_sequence_rows(index, event.modifiers())
+                    event.accept()
+                    return
                 if (event.button() == Qt.MouseButton.LeftButton and index.isValid()
                         and tool.layout.row(index.row()) == -2
                         and index.column() >= tool.table_model.META_COLUMNS
@@ -941,6 +957,15 @@ class AlignmentView:
                 super().mousePressEvent(event)
 
             def mouseMoveEvent(self, event):
+                if self.row_press is not None and event.buttons() & Qt.MouseButton.LeftButton:
+                    from Qt.QtWidgets import QApplication
+
+                    distance = (event.position().toPoint() - self.row_press).manhattanLength()
+                    if distance >= QApplication.startDragDistance():
+                        self.row_press = None
+                        self.startDrag(Qt.DropAction.MoveAction)
+                    event.accept()
+                    return
                 if self.ruler_drag is not None and event.buttons() & Qt.MouseButton.LeftButton:
                     self.drag_ruler(event.position().toPoint())
                     event.accept()
@@ -948,12 +973,40 @@ class AlignmentView:
                 super().mouseMoveEvent(event)
 
             def mouseReleaseEvent(self, event):
+                if self.row_press is not None and event.button() == Qt.MouseButton.LeftButton:
+                    if self.collapse_on_release:
+                        index = self.indexAt(self.row_press)
+                        if tool._workspace_row_index(index.row()) is not None:
+                            tool._select_sequence_rows(index, Qt.KeyboardModifier.NoModifier)
+                    self.row_press = None
+                    event.accept()
+                    return
                 if self.ruler_drag is not None and event.button() == Qt.MouseButton.LeftButton:
                     self.drag_ruler(event.position().toPoint())
                     self.ruler_drag = None
                     event.accept()
                     return
                 super().mouseReleaseEvent(event)
+
+            def setSelection(self, rect, flags):
+                # Across wraps, a viewport rectangle covers unrelated sequences.
+                # Map both corners to the original alignment before selecting.
+                if tool.layout.wrap and tool.layout.span:
+                    a = self.indexAt(rect.topLeft())
+                    b = self.indexAt(rect.bottomRight())
+                    model = tool.table_model
+                    if (a.isValid() and b.isValid()
+                            and a.row() // tool.layout.stride != b.row() // tool.layout.stride
+                            and all(model.META_COLUMNS <= idx.column() < model.columnCount() - 1
+                                    and tool._workspace_row_index(idx.row()) is not None
+                                    for idx in (a, b))):
+                        rows = sorted(tool.layout.row(idx.row()) for idx in (a, b))
+                        columns = [min(model.sequence_column(idx), tool.layout.width - 1)
+                                   for idx in (a, b)]
+                        cells = tool._alignment_selection(*rows, *columns)
+                        self.selectionModel().select(cells, flags)
+                        return
+                super().setSelection(rect, flags)
 
             def drag_ruler(self, point):
                 start, previous, base = self.ruler_drag
@@ -1040,6 +1093,41 @@ class AlignmentView:
         if log:
             self.session.logger.info(message)
 
+    def _alignment_selection(self, top, bottom, start, stop, *, include_labels=False):
+        from Qt.QtCore import QItemSelection
+
+        model = self.table_model
+        first, last = sorted((start, stop))
+        cells = QItemSelection()
+        while first <= last:
+            end = min(last, first + self.layout.span - first % self.layout.span - 1)
+            left = model.residue_index(top, first)
+            if include_labels:
+                left = model.index(left.row(), 0)
+            cells.select(left, model.residue_index(bottom, end))
+            first = end + 1
+        return cells
+
+    def _select_sequence_rows(self, index, modifiers):
+        from Qt.QtCore import QItemSelectionModel, Qt
+
+        flags = QItemSelectionModel.SelectionFlag
+        selection = self.table.selectionModel()
+        row = self.layout.row(index.row())
+        anchor = row
+        if modifiers & Qt.KeyboardModifier.ShiftModifier:
+            anchor = next((i for i, r in enumerate(self.workspace.rows)
+                           if r.row_id == self.table.row_anchor), row)
+        else:
+            self.table.row_anchor = self.workspace.rows[row].row_id
+        selection.setCurrentIndex(index, flags.NoUpdate)
+        mode = flags.ClearAndSelect
+        if modifiers & Qt.KeyboardModifier.ControlModifier:
+            mode = flags.Deselect if selection.isSelected(index) else flags.Select
+        cells = self._alignment_selection(min(anchor, row), max(anchor, row),
+                                          0, self.layout.width - 1, include_labels=True)
+        selection.select(cells, mode)
+
     def _start_ruler_selection(self, index, modifiers):
         from Qt.QtCore import QItemSelectionModel, Qt
 
@@ -1061,18 +1149,11 @@ class AlignmentView:
         self._select_ruler_range(start, column, base)
 
     def _select_ruler_range(self, start, column, base):
-        from Qt.QtCore import QItemSelection, QItemSelectionModel
+        from Qt.QtCore import QItemSelectionModel
 
         self.table.ruler_drag = (start, column, base)
-        model = self.table_model
         flags = QItemSelectionModel.SelectionFlag
-        first, last = sorted((start, column))
-        cells = QItemSelection()
-        while first <= last:
-            end = min(last, first + self.layout.span - first % self.layout.span - 1)
-            cells.select(model.residue_index(0, first),
-                         model.residue_index(self.layout.rows - 1, end))
-            first = end + 1
+        cells = self._alignment_selection(0, self.layout.rows - 1, start, column)
         if base is not None:
             # Toggle against the selection before the press, not the previous drag frame.
             cells.merge(base, flags.Toggle)
@@ -1088,7 +1169,9 @@ class AlignmentView:
                 if column >= self.table_model.META_COLUMNS:
                     column = self.table_model.sequence_column(index) + self.table_model.META_COLUMNS
                 selected.append((self.workspace.rows[row_index].row_id, column))
-        return selected
+        whole = {row_id for row_id, column in selected if column < self.table_model.META_COLUMNS}
+        return ([(row_id, 0) for row_id in whole]
+                + [(row_id, column) for row_id, column in selected if row_id not in whole])
 
     def focus_find(self):
         self.find_edit.setFocus()
@@ -1193,8 +1276,9 @@ class AlignmentView:
                     continue
                 offset = column - self.table_model.META_COLUMNS
                 if offset < 0:
-                    y, _ = self.layout.cell(row, 0)
-                    selection.select(self.table_model.index(y, column), select_flag)
+                    cells = self._alignment_selection(row, row, 0, self.layout.width - 1,
+                                                      include_labels=True)
+                    selection.select(cells, select_flag)
                 elif offset < self.layout.width:
                     selection.select(self.table_model.residue_index(row, offset), select_flag)
         finally:
@@ -1215,6 +1299,7 @@ class AlignmentView:
             return
         selected = self._selected_cells() if preserve_selection else []
         self.table.ruler_drag = None
+        self.table.row_press = None
         self.table.clearSpans()
         self.table.setColumnWidth(self.table_model.columnCount() - 1, self.column_width)
         self.table_model.reset(layout)
@@ -1772,8 +1857,12 @@ class AlignmentView:
             index = self.table_model.index(index.row(), 0)
         selection = self.table.selectionModel()
         flags = QItemSelectionModel.SelectionFlag
-        selection.setCurrentIndex(index, flags.NoUpdate if selection.isSelected(index)
-                                  else flags.ClearAndSelect)
+        if index.column() < self.table_model.META_COLUMNS and not selection.isSelected(index):
+            from Qt.QtCore import Qt
+            self._select_sequence_rows(index, Qt.KeyboardModifier.NoModifier)
+        else:
+            selection.setCurrentIndex(index, flags.NoUpdate if selection.isSelected(index)
+                                      else flags.ClearAndSelect)
         menu = QMenu(self.table)
         menu.addAction("Set as reference").triggered.connect(
             lambda: self.reference_combo.setCurrentIndex(self.reference_combo.findData(row.row_id))
